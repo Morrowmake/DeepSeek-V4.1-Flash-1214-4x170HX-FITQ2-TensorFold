@@ -1,0 +1,747 @@
+From 16ed353a93a6acc884c91045ea002d395f7c6ea3 Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Wed, 30 Dec 2026 22:59:01 +1100
+Subject: [PATCH] Add adaptive concurrent drafting across 1 to 16 streams
+
+Adapt concurrent draft depth from measured verify and draft pass timings, unify the neural and copy verification row budget, and separate adaptive calibration caches.
+---
+ docs/environment.md                           |   8 +-
+ zig/src/core/lanes/trim.zig                   |   3 +-
+ zig/src/core/lanes/windows.zig                |  11 +-
+ zig/src/families/deepseek_v41/calib_gpu.zig   |   6 +-
+ .../families/deepseek_v41/draft/adapt_blk.zig |  15 ++-
+ .../deepseek_v41/draft/calib_measure.zig      |   7 +-
+ .../deepseek_v41/draft/concurrent.zig         | 119 ++++++++++++++++--
+ .../deepseek_v41/draft/concurrent_test.zig    | 118 ++++++++++++++---
+ .../deepseek_v41/draft/lane_owner.zig         |   1 +
+ zig/src/families/deepseek_v41/draft/lanes.zig |   6 +
+ .../families/deepseek_v41/draft/policy.zig    |  54 +++++++-
+ zig/src/families/deepseek_v41/dspark_rows.zig |   2 +-
+ .../families/deepseek_v41/dspark_slots.zig    |   2 +-
+ .../deepseek_v41/dspark_slots_device.zig      |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../families/deepseek_v41/serve_engine.zig    |   9 +-
+ zig/src/platform/environment_deepseek.zig     |   6 +-
+ 17 files changed, 319 insertions(+), 51 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 3f1b0df9..c44dce41 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -722,10 +722,10 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_DRAFT_GRAPHS` | 0 (host), 1 (device candidates and CUDA graphs), or device (eager device candidates); unset or blank: host |
+ | `TF_DSV41_DRAFT_GRAPHS_MAX` | a whole maximum draft graph count from 0 to 4294967295 (unset: 32; blank refused) |
+ | `TF_DSV41_GRAPH_FLOOR` | shed or hold (unset or blank: shed) |
+-| `TF_DSV41_DSPARK_CONC_K` | 0 or 1 (default 0). On CUDA, set on all ranks and during AOT preparation. Replaces DRAFT_PLAIN_STREAMS. With 1, 2, 3, 4–5, 6–7 or 8 decoding streams propose up to 7, 5, 4, 3, 2 or 1 tokens each. Limit by ROWS_CAP including one pending token per stream. Use plain decode when even one proposal each cannot fit or above 8 streams. DSPARK_BLOCK sets the solo ceiling (5–7, default 7 here). Requires slot drafts for multiple slots. |
+-| `TF_DSV41_DSPARK_CONC_B2` | With `TF_DSV41_DSPARK_CONC_K=1`, override the proposal count for exactly 2 active streams (0 to 7, default 5). Zero selects plain decode. Set on all ranks. Requires K ≤ DSPARK_BLOCK and 2 × (K + 1) ≤ ROWS_CAP. |
+-| `TF_DSV41_DSPARK_CONC_B4` | With `TF_DSV41_DSPARK_CONC_K=1`, override the proposal count for exactly 4 active streams (0 to 5, default 3). Zero selects plain decode. Set on all ranks. Requires K ≤ DSPARK_BLOCK and 4 × (K + 1) ≤ ROWS_CAP. |
+-| `TF_DSV41_DSPARK_CONC_B8` | With `TF_DSV41_DSPARK_CONC_K=1`, override the proposal count for exactly 8 active streams (0 to 2, default 1). Zero selects plain decode. Set on all ranks. Requires K ≤ DSPARK_BLOCK and 8 × (K + 1) ≤ ROWS_CAP. |
++| `TF_DSV41_DSPARK_CONC_K` | 0 or 1 (default 0). On CUDA, set on all ranks and during AOT preparation. Replaces DRAFT_PLAIN_STREAMS. Price proposal depths against plain decode using accepted runs and the measured verification buckets. With 1–2, 3–4, 5–8 or 9–16 streams, propose up to 7, 5, 4 or 3 tokens each. Pending rows, neural drafts and copies share ROWS_CAP. Leave SLOT_DRAFT_GROUP unset to group all eligible slots. DSPARK_BLOCK sets the solo ceiling (5–7, default 7 here). Requires slot drafts for multiple slots. |
++| `TF_DSV41_DSPARK_CONC_B2` | With `TF_DSV41_DSPARK_CONC_K=1`, override the proposal count for exactly 2 active streams (0 to 7, automatic by default). Zero selects plain decode. Set on all ranks. Requires K ≤ DSPARK_BLOCK and 2 × (K + 1) ≤ ROWS_CAP. |
++| `TF_DSV41_DSPARK_CONC_B4` | With `TF_DSV41_DSPARK_CONC_K=1`, override the proposal count for exactly 4 active streams (0 to 5, automatic by default). Zero selects plain decode. Set on all ranks. Requires K ≤ DSPARK_BLOCK and 4 × (K + 1) ≤ ROWS_CAP. |
++| `TF_DSV41_DSPARK_CONC_B8` | With `TF_DSV41_DSPARK_CONC_K=1`, override the proposal count for exactly 8 active streams (0 to 2, automatic by default). Zero selects plain decode. Set on all ranks. Requires K ≤ DSPARK_BLOCK and 8 × (K + 1) ≤ ROWS_CAP. |
+ | `TF_DSV41_DRAFT_CHAIN` | 0 or 1 (1 runs the draft chain on the device; unset or blank: host chain) |
+ | `TF_DSV41_DRAFT_OVERLAP` | 0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial) |
+ | `TF_DSV41_DRAFT_CAPTURE` | 0 or 1 (1 captures each new draft pass key, default on with DSPARK_CONC_K and off otherwise, blank disables) |
+diff --git a/zig/src/core/lanes/trim.zig b/zig/src/core/lanes/trim.zig
+index 3e7e2840..cbb73243 100644
+--- a/zig/src/core/lanes/trim.zig
++++ b/zig/src/core/lanes/trim.zig
+@@ -6,7 +6,8 @@ const Stream = @import("stream.zig").Stream;
+ /// One planned window as the policy sees it.
+ pub const Window = struct {
+     stream: *Stream,
+-    drafted: bool, // head drafts the policy may trim; every other window runs whole
++    drafted: bool, // head drafts
++    copy_rate: ?f64 = null, // copied prefix, also trimmable; forced tokens remain mandatory
+     rows: u32, // rows as planned, the pending row included
+     parents: ?[]const i32, // the drafts' parents for a tree (null: a chain)
+ };
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index b40d235d..5676dff1 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -375,15 +375,22 @@ pub fn keepProbe(p: *const Plan, counts: []u32) void {
+     }
+ }
+ 
+-/// A family's row policy decides each head window's drafts (lanes/trim.zig); other windows run whole.
++/// A family's row policy may shorten head or copy prefixes. Forced windows run whole.
+ fn trimmed(e: *Engine, plans: []Plan, t: trim.Trim) !void {
+     const a = e.arena.allocator();
+     const asks = try a.alloc(trim.Window, plans.len);
+-    for (asks, plans) |*w, p| w.* = .{ .stream = p.stream, .drafted = p.kind == .head, .rows = @intCast(1 + p.count()), .parents = p.parents };
++    for (asks, plans) |*w, p| w.* = .{
++        .stream = p.stream,
++        .drafted = p.kind == .head,
++        .copy_rate = if (p.kind != .copy) null else if (e.cfg.own_copy_rates) copiedRate(e, p.stream, p.recalled) else e.cfg.copy_rate,
++        .rows = @intCast(1 + p.count()),
++        .parents = p.parents,
++    };
+     const out = try a.alloc(trim.Choice, plans.len);
+     for (out, plans) |*o, p| o.* = .{ .count = @intCast(p.count()) };
+     try t.choose(asks, e.alone and plans.len == 1, a, out);
+     for (plans, out) |*p, c| {
++        if (p.kind == .copy and c.count < p.count()) try cut.prefix(a, p, c.count);
+         if (p.kind != .head) continue;
+         if (c.nodes) |nodes| {
+             if (p.parents == null or p.held > 0) return error.TrimNodesNeedTree;
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index facf1d4f..245c117e 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -49,7 +49,11 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     const tgt = gt.target();
+     const pass = m.draftPass();
+     const rows: u32 = @min(cm.max_rows, if (gt.rows != null) rowtab.seg_max else gt.max_rows);
+-    var plan = try cm.Plan.init(gpa, m.slots, rows_cap, rows, how, pass != null);
++    const capacity = if (gt.rows) |b|
++        @import("batch_target.zig").packCap(b.cap, @import("batch.zig").rowOptions(f).batch_invariant)
++    else
++        rows;
++    var plan = try cm.Plan.initPacked(gpa, m.slots, rows_cap, capacity, rows, how, pass != null);
+     defer plan.deinit(gpa);
+     if (ids.len < 2) return error.CalibPrompt;
+     var lens: [4]usize = undefined;
+diff --git a/zig/src/families/deepseek_v41/draft/adapt_blk.zig b/zig/src/families/deepseek_v41/draft/adapt_blk.zig
+index 1b270dc3..1ed9c122 100644
+--- a/zig/src/families/deepseek_v41/draft/adapt_blk.zig
++++ b/zig/src/families/deepseek_v41/draft/adapt_blk.zig
+@@ -52,27 +52,34 @@ pub const State = struct {
+     cap: u32,
+     ceiling: u32,
+     overrides: Widths = .{},
++    costs: ?@import("costs.zig").Costs = null,
++    mean_run: f64 = 3.0,
++    group: u32 = 16,
+ 
+-    pub fn init(cap: u32, ceiling: u32) !State {
++    pub fn init(cap: u32, ceiling: u32, group: u32) !State {
+         return .{
+             .cap = cap,
++            .group = group,
+             .ceiling = ceiling,
+             .overrides = try Widths.read(@import("sys").environment.Process{}),
+         };
+     }
+ 
+     pub fn forBatch(s: *const State, active: usize) u32 {
+-        return s.overrides.width(active, s.cap, s.ceiling);
++        const top = s.overrides.width(active, s.cap, s.ceiling);
++        if (top == 0 or s.overrides.fixed(active) != null) return top;
++        const costs = s.costs orelse return top;
++        return @import("concurrent.zig").profiled(@intCast(active), top, s.cap, s.mean_run, costs, s.group);
+     }
+ 
+     pub fn capacity(s: *const State) u32 {
+-        return s.forBatch(1);
++        return s.overrides.width(1, s.cap, s.ceiling);
+     }
+ };
+ 
+ pub fn configure(opts: anytype, adaptive: ?*State) void {
+     const s = adaptive orelse return;
+-    opts.depth.plain_streams = @min(9, s.cap / 2 + 1);
++    opts.depth.plain_streams = @min(17, s.cap / 2 + 1);
+     opts.shape.block = s.capacity();
+     const depth = @import("sys").environment.rawText("TF_DSV41_DRAFT_DEPTH") orelse "";
+     if (opts.depth.mode == .cost and !opts.depth.hybrid.enabled and std.mem.trim(u8, depth, " \t\r\n").len == 0)
+diff --git a/zig/src/families/deepseek_v41/draft/calib_measure.zig b/zig/src/families/deepseek_v41/draft/calib_measure.zig
+index a834fcd8..875629c5 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_measure.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_measure.zig
+@@ -211,6 +211,11 @@ pub const Plan = struct {
+         return initWide(gpa, slots, rows_cap, rows, m, draft, &wide);
+     }
+ 
++    /// Price only buckets the runtime can pack in a single target call, even if larger graphs exist.
++    pub fn initPacked(gpa: Allocator, slots: u32, graphs: u64, pack: u32, rows: u32, m: Method, draft: bool) !Plan {
++        return init(gpa, slots, @min(graphs, pack), rows, m, draft);
++    }
++
+     /// `init` timing the shared windows of `list` (ascending, at most `wide.len`) in place of the reference's.
+     pub fn initWide(gpa: Allocator, slots: u32, rows_cap: u64, rows: u32, m: Method, draft: bool, list: []const u32) !Plan {
+         if (rows == 0 or rows > max_rows) return error.BadRows;
+@@ -297,7 +302,7 @@ pub const Plan = struct {
+         while (r <= hi) : (r += 1) for (0..p.m.warm + p.m.reps) |k| try p.runs.append(gpa, one(r, k < p.m.warm, recheck));
+     }
+ 
+-    /// A shared window of `b` rows over as many slots as it needs.
++    /// One packed forward. Each segment owns distinct KV state and holds at most slot_rows tokens.
+     fn wideRun(b: u32, j: u32, warm: bool) Run {
+         const k = ceilDiv(b, slot_rows);
+         var parts: [4]u32 = undefined;
+diff --git a/zig/src/families/deepseek_v41/draft/concurrent.zig b/zig/src/families/deepseek_v41/draft/concurrent.zig
+index c4a9f86c..5b536485 100644
+--- a/zig/src/families/deepseek_v41/draft/concurrent.zig
++++ b/zig/src/families/deepseek_v41/draft/concurrent.zig
+@@ -27,17 +27,118 @@ pub const Widths = struct {
+         return settings;
+     }
+ 
++    pub fn fixed(w: Widths, active: usize) ?u32 {
++        return switch (active) {
++            2 => w.b2,
++            4 => w.b4,
++            8 => w.b8,
++            else => null,
++        };
++    }
++
+     pub fn width(w: Widths, active: usize, cap: u32, ceiling: u32) u32 {
+-        const desired: u32 = switch (active) {
+-            1 => 7,
+-            2 => w.b2 orelse 5,
+-            3 => 4,
+-            4 => w.b4 orelse 3,
+-            5 => 3,
+-            6, 7 => 2,
+-            8 => w.b8 orelse 1,
++        const limit: u32 = switch (active) {
++            1, 2 => 7,
++            3, 4 => 5,
++            5...8 => 4,
++            9...16 => 3,
+             else => return 0,
+         };
+-        return @min(ceiling, desired, cap / @as(u32, @intCast(active)) -| 1);
++        return @min(ceiling, w.fixed(active) orelse limit, cap / @as(u32, @intCast(active)) -| 1);
+     }
+ };
++
++const std = @import("std");
++const Costs = @import("costs.zig").Costs;
++const bucketRows = @import("../rowtab.zig").bucketRows;
++
++/// Estimate accepted tokens through depth five. A fully accepted prefix was censored by the verify budget.
++pub fn expectedRun(q: []const f64, verified: usize, accepted: usize) f64 {
++    const n = @min(verified, q.len, 5);
++    if (accepted < n or n == 5 or q.len == 0) return @floatFromInt(@min(n, accepted));
++    var run: f64 = @floatFromInt(n);
++    var p: f64 = 1;
++    for (n..5) |i| {
++        const chance = q[@min(i, q.len - 1)];
++        if (!std.math.isFinite(chance)) break;
++        p *= std.math.clamp(chance, 0, 1);
++        run += p;
++    }
++    return run;
++}
++
++/// Use a common proposal block. The expected run sets the geometric survival curve for the next round.
++pub fn profiled(active: u32, top: u32, cap: u32, run: f64, costs: Costs, group: u32) u32 {
++    if (top == 0 or active == 0 or group == 0 or !std.math.isFinite(run)) return 0;
++    const root = bucketRows(active, cap) orelse return 0;
++    const extra = costs.slot * @as(f64, @floatFromInt(active - 1));
++    const plain = costs.rowsMs(root) + extra;
++    const passes = (active - 1) / group + 1;
++    const draft = costs.draft * @as(f64, @floatFromInt(passes));
++    var lo: f64 = 0;
++    var hi: f64 = 1;
++    for (0..12) |_| {
++        const mid = (lo + hi) * 0.5;
++        if (expectedRun(&.{mid}, 0, 0) < run) lo = mid else hi = mid;
++    }
++    var best: u32 = 0;
++    var rate = 1 / plain;
++    var gain: f64 = 1;
++    var survival: f64 = 1;
++    for (1..top + 1) |i| {
++        const k: u32 = @intCast(i);
++        const rows = bucketRows(active * (k + 1), cap) orelse break;
++        survival *= lo;
++        gain += survival;
++        const ms = costs.rowsMs(rows) + extra + draft;
++        if (ms > 0 and gain / ms > rate) {
++            rate = gain / ms;
++            best = k;
++        }
++    }
++    return best;
++}
++
++/// Reserve mandatory rows first. Score complete prefixes together, including the cost of graph padding.
++pub const Prefix = struct {
++    q: []const f64 = &.{},
++    copy: ?f64 = null,
++    limit: usize = 0,
++    kept: u32 = 0,
++    reach: f64 = 1,
++
++    fn next(p: Prefix) f64 {
++        if (p.kept >= p.limit) return 0;
++        const chance = p.copy orelse p.q[p.kept];
++        return if (std.math.isFinite(chance)) p.reach * std.math.clamp(chance, 0, 1) else 0;
++    }
++};
++
++pub fn budget(prefixes: []Prefix, mandatory: u32, cap: u32, costs: Costs, result: []u32) void {
++    @memset(result, 0);
++    if (mandatory >= cap) return;
++    const extra = costs.slot * @as(f64, @floatFromInt(prefixes.len -| 1));
++    var tokens: f64 = @floatFromInt(mandatory);
++    var best = tokens / (costs.rowsMs(bucketRows(mandatory, cap) orelse return) + extra);
++    for (mandatory + 1..cap + 1) |rows| {
++        var pick: ?*Prefix = null;
++        var gain: f64 = 0;
++        for (prefixes) |*p| {
++            const value = p.next();
++            if (value > gain or (value == gain and pick != null and p.kept < pick.?.kept)) {
++                gain = value;
++                pick = p;
++            }
++        }
++        const winner = pick orelse break;
++        winner.reach = gain;
++        winner.kept += 1;
++        tokens += gain;
++        const bucket = bucketRows(@intCast(rows), cap) orelse break;
++        const rate = tokens / (costs.rowsMs(bucket) + extra);
++        if (rate > best) {
++            best = rate;
++            for (prefixes, result) |p, *k| k.* = p.kept;
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/draft/concurrent_test.zig b/zig/src/families/deepseek_v41/draft/concurrent_test.zig
+index da415003..4030d9f5 100644
+--- a/zig/src/families/deepseek_v41/draft/concurrent_test.zig
++++ b/zig/src/families/deepseek_v41/draft/concurrent_test.zig
+@@ -9,18 +9,18 @@ const twin = @import("twin.zig");
+ const lanes = @import("lanes");
+ 
+ test "concurrent passes include pending tokens, guard at capacity and keep a distinct graph per shape" {
+-    const want = [_]u32{ 0, 7, 5, 4, 3, 3, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
++    const want = [_]u32{ 0, 7, 7, 5, 5, 3, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0 };
+     for (want, 0..) |n, b| try t.expectEqual(n, adapt.width(b, 24, 7));
+     try t.expectEqual(6, adapt.width(1, 24, 6));
+     for (6..65) |cap| for (1..17) |b| {
+         const n = adapt.width(b, @intCast(cap), 7);
+-        if (n == 0) try t.expect(b > 8 or b * 2 > cap) else try t.expect(b * (n + 1) <= cap);
++        if (n == 0) try t.expect(b * 2 > cap) else try t.expect(b * (n + 1) <= cap);
+     };
+     const s = try rows.Shapes.init(7, 16, 24, true);
+     var seen: [64]u32 = undefined;
+     var used: usize = 0;
+     for (s.blocks()) |n| for (1..17) |b| {
+-        if (b * (n + 1) > 24 or (n > 5 and b > 1)) {
++        if (b * (n + 1) > 24 or (n > 5 and b > 2)) {
+             try t.expectError(error.BadPlan, s.header(n, b));
+             continue;
+         }
+@@ -49,7 +49,7 @@ test "all concurrency programs use stacked slot addresses with the original KV r
+     const ring = emit.ringRows(&f.cfg);
+     f.cfg.dspark_block = 7;
+     try t.expectEqual(ring, emit.ringRows(&f.cfg));
+-    const s = try rows.Shapes.init(7, 16, 24, true);
++    const s = try rows.Shapes.init(7, 16, 64, true);
+     var plan: @import("../buffers.zig").Plan = .{ .a = a };
+     for (s.blocks()) |n| for (1..s.most(n) + 1) |b| {
+         const pg = try emit.emitPassSlots(a, &f.cfg, &f.w, f.o, n, @intCast(b), 16);
+@@ -74,54 +74,56 @@ fn propose(ptr: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) !voi
+ }
+ 
+ test "concurrent asynchronous proposals survive staggered arrivals, departures and width changes" {
+-    try staggered(.{});
++    try staggered(.{}, 8, 24);
++    try staggered(.{}, 16, 64);
+ }
+ 
+ test "overridden concurrent widths and plain rounds match serial tokens across arrivals and departures" {
+-    try staggered(.{ .b2 = 7, .b4 = 5, .b8 = 0 });
+-    try staggered(.{ .b2 = 6, .b4 = 2, .b8 = 2 });
++    try staggered(.{ .b2 = 7, .b4 = 5, .b8 = 0 }, 8, 24);
++    try staggered(.{ .b2 = 6, .b4 = 2, .b8 = 2 }, 8, 24);
+ }
+ 
+-fn staggered(comptime overrides: @import("concurrent.zig").Widths) !void {
++fn staggered(comptime overrides: @import("concurrent.zig").Widths, comptime slots: u32, comptime cap: u32) !void {
+     const Async = struct {
+         fn begin(ptr: *anyopaque, asks: []const iface.Ask) !void {
+             const d: *twin.Drafter = @ptrCast(@alignCast(ptr));
+-            d.shape.block = overrides.width(asks.len, 24, 7);
++            d.shape.block = overrides.width(asks.len, cap, 7);
+             try t.expect(d.shape.block != 0);
+             try d.passAsync().vtable.begin.?(ptr, asks);
+         }
+     };
+     const alloc = t.allocator;
+-    const model = try twin.Twin.init(alloc, .{ .block = 7, .bigram = 8, .head = 0.08 }, 9);
++    const model = try twin.Twin.init(alloc, .{ .block = 7, .bigram = 8, .head = 0.08 }, slots + 1);
+     defer model.deinit();
+-    const d = try twin.Drafter.init(alloc, model, 8);
++    const d = try twin.Drafter.init(alloc, model, slots);
+     defer d.deinit();
+     d.check_ring = true;
+     var table = d.passAsync().vtable.*;
+     table.propose = propose;
+     table.begin = Async.begin;
+-    var state: adapt.State = .{ .cap = 24, .ceiling = 7, .overrides = overrides };
++    var state: adapt.State = .{ .cap = cap, .ceiling = 7, .overrides = overrides };
+     const pass: iface.Pass = .{ .ptr = d, .vtable = &table, .adaptive = &state };
+     var costs = try @import("costs.zig").defaults(alloc, 64);
+     defer costs.deinit(alloc);
+     const x = try @import("lanes.zig").Lanes.init(alloc, model.target(), pass, costs, .{
+         .shape = d.shape,
+-        .slots = 8,
++        .slots = slots,
+         .depth = .{ .plain_streams = 2 },
+         .spec = .{ .on = true },
+     });
+     defer x.deinit();
+-    try t.expectEqual(9, x.opts.depth.plain_streams);
+-    for (9..17) |active| try t.expect(x.policy.plain(active));
++    const stop = @min(17, cap / 2 + 1);
++    try t.expectEqual(stop, x.opts.depth.plain_streams);
++    for (stop..17) |active| try t.expect(x.policy.plain(active));
+     var arena = std.heap.ArenaAllocator.init(alloc);
+     defer arena.deinit();
+-    var cfg = try lanes.Config.init(alloc, try x.model(arena.allocator(), 24), 16, 15);
++    var cfg = try lanes.Config.init(alloc, try x.model(arena.allocator(), cap), 16, 15);
+     defer cfg.deinit(alloc);
+     var clock: lanes.fake.FixedClock = .{};
+     var e = lanes.Engine.init(alloc, &cfg, x.backend(), clock.clock());
+     defer e.deinit();
+     x.attach(&e);
+-    var streams: [8]lanes.Stream = undefined;
++    var streams: [slots]lanes.Stream = undefined;
+     var count: usize = 0;
+     defer for (streams[0..count]) |*s| s.deinit(alloc);
+     const prompt = @import("plain_streams_test.zig").a1;
+@@ -137,7 +139,7 @@ fn staggered(comptime overrides: @import("concurrent.zig").Widths) !void {
+     }
+     try t.expect(e.activeCount() == 0 and x.spec.?.stats.hit > 0 and e.drafted > 0);
+     for (&streams, 0..) |*s, i| {
+-        const expected = try model.serial(8, prompt[i..], 40 + i * 6, null, null);
++        const expected = try model.serial(slots, prompt[i..], 40 + i * 6, null, null);
+         defer alloc.free(expected);
+         try t.expectEqualSlices(u32, expected, s.emitted());
+     }
+@@ -174,3 +176,83 @@ test "concurrent plain passes leave no pending speculation and can resume at ano
+     try t.expectEqual(2, s.launchFor(cands[0..2], &state).len);
+     try t.expectEqual(7, s.block);
+ }
++
++const concurrent = @import("concurrent.zig");
++const rowtab = @import("../rowtab.zig");
++
++test "all neural and mixed copy batches stay within one packed verification forward" {
++    var times: [64]f64 = @splat(10);
++    const costs: @import("costs.zig").Costs = .{ .verify = &times, .draft = 1 };
++    var plans: [16]concurrent.Prefix = undefined;
++    var kept: [16]u32 = undefined;
++    var segs: [16]rowtab.Seg = undefined;
++    var ranges: [16][2]usize = undefined;
++    for ([_]u32{ 16, 24, 32, 48, 64 }) |cap| for (1..17) |n| {
++        for (0..n + 1) |copies| {
++            for (plans[0..n], 0..) |*p, i| p.* = if (i < copies)
++                .{ .copy = 0.95, .limit = 5 }
++            else
++                .{ .q = &.{ 0.92, 0.8, 0.7 }, .limit = 3 };
++            concurrent.budget(plans[0..n], @intCast(n), cap, costs, kept[0..n]);
++            for (segs[0..n], kept[0..n], 0..) |*seg, k, i| {
++                try t.expect(k <= plans[i].limit);
++                seg.* = .{ .slot = @intCast(i), .start = 4, .rows = 1 + k };
++            }
++            try t.expectEqual(@min(cap, 4 * n + 2 * copies), rowtab.totalRows(segs[0..n]));
++            try t.expectEqual(1, try rowtab.pack(segs[0..n], cap, &ranges));
++        }
++    };
++    // A single excess copy breaks the one-forward contract.
++    segs[0].rows += 1;
++    try t.expectEqual(2, try rowtab.pack(&segs, 64, &ranges));
++}
++
++test "profiled depths see rejected and budget-censored runs and price the actual bucket" {
++    try t.expectEqual(1, concurrent.expectedRun(&.{ 0.9, 0.95 }, 2, 1));
++    try t.expect(concurrent.expectedRun(&.{ 0.9, 0.95 }, 2, 2) > 4);
++    var times: [64]f64 = @splat(10);
++    var state: adapt.State = .{ .cap = 64, .ceiling = 7, .costs = .{ .verify = &times, .draft = 1 } };
++    for ([_]usize{ 1, 2, 4, 8, 16 }, [_]u32{ 7, 7, 5, 4, 3 }) |n, k| {
++        try t.expectEqual(k, state.forBatch(n));
++        const shapes = try rows.Shapes.init(7, 16, 64, true);
++        try t.expect(shapes.most(k) >= n);
++        var groups: [16][2]usize = undefined;
++        try t.expectEqual(1, rows.groups(n, shapes.most(k), &groups));
++    }
++    times[47] = 60;
++    times[63] = 80;
++    try t.expectEqual(1, state.forBatch(16));
++    state.group = 4;
++    state.costs.?.draft = 3;
++    try t.expectEqual(0, state.forBatch(16));
++    state.group = 16;
++    try t.expectEqual(1, state.forBatch(16));
++    state.mean_run = 0.01;
++    try t.expectEqual(0, state.forBatch(16));
++    state.mean_run = 4;
++    state.costs.?.draft = 100;
++    try t.expectEqual(0, state.forBatch(8));
++    try t.expectEqual(7, state.capacity());
++}
++
++test "wide calibration packs each shared bucket in one forward and excludes oversized samples" {
++    const cm = @import("calib_measure.zig");
++    for (cm.wide, 1..) |cap, count| {
++        var plan = try cm.Plan.initPacked(t.allocator, 16, 64, cap, 16, .{}, false);
++        defer plan.deinit(t.allocator);
++        try t.expectEqualSlices(u32, cm.wide[0..count], plan.wideBucketsOf());
++        var seen: usize = 0;
++        for (plan.runs.items) |run| {
++            if (run.what != .shared or run.what.shared == 0 or !run.warm) continue;
++            var segs: [4]rowtab.Seg = undefined;
++            var ranges: [4][2]usize = undefined;
++            const mix = segs[0..run.nsegs];
++            for (mix, run.segments()) |*o, s| o.* = .{ .slot = s.slot, .start = 0, .rows = s.rows };
++            try t.expectEqual(cm.wide[seen], rowtab.totalRows(mix));
++            try t.expectEqual(1, try rowtab.pack(mix, cap, &ranges));
++            try t.expect((try rowtab.pack(mix, 16, &ranges)) > 1);
++            seen += 1;
++        }
++        try t.expectEqual(count, seen);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+index 10026100..517cd385 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -54,6 +54,7 @@ pub fn deinit(x: *ln.Lanes) void {
+     x.streams.deinit(x.gpa);
+     x.free.deinit(x.gpa);
+     x.drawn.deinit(x.gpa);
++    if (x.pass.adaptive) |state| state.costs = null;
+     x.policy.deinit();
+     x.scratch.deinit();
+     x.gpa.free(x.drafts);
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 13b8660b..4c50eaf1 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -24,6 +24,7 @@ pub const St = struct {
+     held: [@import("hybrid_spark.zig").max_linear]u32 = undefined, // the last pass's drafts + optional copy tail
+     conf: [@import("hybrid_spark.zig").max_linear]f64 = undefined,
+     mtp_n: u32 = 0,
++    mean_run: f64 = 3.0,
+     front: ?*@import("hybrid_spark.zig").Front = null,
+     hybrid: @import("hybrid_spark.zig").State = .{},
+     n: u32 = 0, // drafts held (0: none this round)
+@@ -130,6 +131,11 @@ pub const Lanes = struct {
+     /// The per-slot verification width, shared forward width and measured costs.
+     pub fn model(x: *Lanes, arena: Allocator, batch_rows: u32) !lanes.Model {
+         x.policy.depth.forward_rows = batch_rows;
++        if (x.pass.adaptive) |adaptive| {
++            adaptive.costs = x.policy.depth.costs;
++            adaptive.cap = @min(adaptive.cap, batch_rows);
++            x.policy.depth.set.max_rows = @min(x.policy.depth.set.max_rows, adaptive.cap);
++        }
+         const v = x.policy.depth.costs.verify;
+         const max_r = @import("lookup.zig").verificationRows(x.policy.depth.set, x.opts.siblings, try envOn("TF_EDIT_COPY_DRAFT"));
+         const window = try arena.alloc(lanes.config.Cost, @min(v.len, max_r));
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index ec9e0734..b304e32f 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -8,6 +8,7 @@ const calib = @import("calib.zig");
+ const tree = @import("tree.zig");
+ const Costs = @import("costs.zig").Costs;
+ const ln = @import("lanes.zig");
++const concurrent = @import("concurrent.zig");
+ const acclog = @import("acclog.zig");
+ 
+ pub const Policy = struct {
+@@ -45,6 +46,14 @@ pub const Policy = struct {
+ 
+     pub fn plain(p: *const Policy, active: usize) bool {
+         if (p.owner.pass.adaptive) |state| {
++            var total: f64 = 0;
++            var count: f64 = 0;
++            for (p.owner.by_slot) |slot| if (slot) |live| {
++                if (live.len == 0) continue;
++                total += live.mean_run;
++                count += 1;
++            };
++            state.mean_run = if (count > 0) total / count else 3.0;
+             if (state.ceiling != 0 and active != 0) return state.forBatch(active) == 0;
+         }
+         return p.depth.set.plain_streams > 0 and active >= p.depth.set.plain_streams;
+@@ -94,9 +103,40 @@ pub const Policy = struct {
+         acclog.choose(windows.len, total, others, la.items);
+     }
+ 
++    fn sharedBudget(p: *Policy, windows: []const lt.Window, arena: Allocator, out: []lt.Choice) !void {
++        const state = p.owner.pass.adaptive orelse return;
++        if (windows.len <= 1) return;
++        const prefixes = try arena.alloc(concurrent.Prefix, windows.len);
++        const kept = try arena.alloc(u32, windows.len);
++        var mandatory: u32 = 0;
++        for (windows, prefixes) |w, *pr| {
++            pr.* = .{};
++            if (w.copy_rate) |rate| {
++                pr.* = .{ .copy = rate, .limit = w.rows - 1 };
++            } else if (w.drafted) {
++                const st = p.owner.state(w.stream) orelse return error.MissingStream;
++                const n = @min(st.n, w.rows - 1);
++                const qs = try arena.alloc(f64, n);
++                const cal = p.depth.calForConst(streamSampled(w.stream.sampling));
++                for (st.conf[0..n], qs, 0..) |c, *q, j| q.* = cal.q(j, c);
++                pr.* = .{ .q = qs, .limit = n };
++            } else {
++                mandatory += w.rows;
++                continue;
++            }
++            mandatory += 1;
++        }
++        const cap: u32 = @intCast(@min(state.cap, p.depth.set.max_rows, p.depth.forward_rows));
++        concurrent.budget(prefixes, mandatory, cap, p.depth.costs, kept);
++        for (windows, kept, out) |w, k, *o| {
++            if (w.copy_rate != null or w.drafted) o.count = k;
++        }
++    }
++
+     fn chooseRows(ptr: *anyopaque, windows: []const lt.Window, alone: bool, arena: Allocator, out: []lt.Choice) anyerror!void {
+         const p = self(ptr);
+         const x = p.owner;
++        try p.sharedBudget(windows, arena, out);
+         var asks: std.ArrayList(depth.Depth.Ask) = .empty;
+         var at: std.ArrayList(usize) = .empty; // the window of each ask
+         var others: u64 = 0;
+@@ -104,11 +144,11 @@ pub const Policy = struct {
+         for (windows, 0..) |w, i| {
+             const st = x.state(w.stream);
+             if (!w.drafted or st == null or st.?.n == 0) {
+-                others += w.rows;
++                others += 1 + out[i].count;
+                 other_windows += 1;
+                 continue;
+             }
+-            const main = @min(st.?.n, w.rows - 1);
++            const main = @min(st.?.n, out[i].count);
+             const conf = try arena.dupe(f64, st.?.conf[0..main]);
+             try asks.append(arena, .{ .slot = st.?.slot, .tokens = st.?.held[0..main], .conf = conf, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+             try at.append(arena, i);
+@@ -195,6 +235,8 @@ pub const Policy = struct {
+         @import("lanes_autoskip.zig").observeCommit(p.owner, c);
+         acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
+         if (!st.shown_set or !c.drafted) {
++            // Fade stale rejections while decoding plain so a changed continuation can be probed again.
++            if (p.owner.pass.adaptive != null) st.mean_run += (3.0 - st.mean_run) / 16;
+             try p.depth.record(st.slot, c.rows, c.path.len, null);
+             p.depth.bonus(st.slot, c.bonus);
+             return;
+@@ -205,6 +247,14 @@ pub const Policy = struct {
+             if (n < st.n) main_rows += 1 else any_sib = true;
+         }
+         if (!any_sib) {
++            if (p.owner.pass.adaptive != null) {
++                var q: [7]f64 = undefined;
++                const cal = p.depth.calForConst(streamSampled(c.stream.sampling));
++                const n = @min(st.n, q.len);
++                for (st.conf[0..n], q[0..n], 0..) |v, *chance, i| chance.* = cal.q(i, v);
++                const run = concurrent.expectedRun(q[0..n], main_rows - 1, c.path.len -| 1);
++                st.mean_run += 0.25 * (run - st.mean_run);
++            }
+             try p.depth.record(st.slot, c.rows, c.path.len, null);
+             p.depth.bonus(st.slot, c.bonus);
+             return;
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index 7dfbefae..2cd63198 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -260,7 +260,7 @@ pub const Shapes = struct {
+     pub fn most(s: Shapes, n: u32) u32 {
+         if (!s.adaptive) return if (n == s.fixed[0]) s.group else 0;
+         if (std.mem.indexOfScalar(u32, s.blocks(), n) == null) return 0;
+-        return @min(s.group, s.cap / (n + 1), if (n > adapt.trained) @as(u32, 1) else 15);
++        return @min(s.group, s.cap / (n + 1), if (n > adapt.trained) @as(u32, 2) else 16);
+     }
+ 
+     pub fn index(s: *const Shapes, n: u32, k: usize) !usize {
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 9c3592fc..f09f7df8 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -184,7 +184,7 @@ pub const SlotPass = struct {
+             .group = group,
+             .shapes = shapes,
+             .block = f.cfg.dspark_block,
+-            .adaptive = if (shapes.adaptive) try @import("draft/adapt_blk.zig").State.init(shapes.cap, f.cfg.dspark_block) else null,
++            .adaptive = if (shapes.adaptive) try @import("draft/adapt_blk.zig").State.init(shapes.cap, f.cfg.dspark_block, shapes.group) else null,
+             .valid = valid,
+             .arena = std.heap.ArenaAllocator.init(gpa),
+             .programs = undefined,
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 6efa0a99..a18a3f44 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -217,6 +217,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+     for (x.order[0..asks.len], 0..) |*o, i| o.* = i;
+     std.sort.insertion(usize, x.order[0..asks.len], asks, bySlot);
+     var ok = asks.len == dl.k;
++    if (x.adaptive) |a| ok = ok and x.block == a.forBatch(asks.len);
+     if (ok) {
+         try x.staged.?.synchronize(); // the accept's copy back (not the passes)
+         const h: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, x.hscr.?.bytes[0 .. 8 * scr_len]));
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 312d67e9..4e6a1f61 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -320,7 +320,7 @@ const Concurrent = struct {
+ test "DeepSeek strict env: concurrent overrides preserve the other widths and count the pending token" {
+     const Widths = @import("draft/concurrent.zig").Widths;
+     const defaults = try Widths.read(Concurrent{});
+-    for ([_]usize{ 2, 4, 8 }, [_]u32{ 5, 3, 1 }) |batch, k| {
++    for ([_]usize{ 2, 4, 8 }, [_]u32{ 7, 5, 2 }) |batch, k| {
+         try t.expectEqual(k, defaults.width(batch, 24, 7));
+     }
+     var count: usize = 0;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 124e4398..f05eebe2 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -177,7 +177,10 @@ pub const Served = struct {
+         s.nd = .{};
+         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
+         const knobs = calib_env.Knobs.fromEnv();
+-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @import("kv_pool_auto.zig").resolvedWindow(context, m.f.opts.limit) };
++        const pack = if (m.rows) |b| @import("batch_target.zig").packCap(b.cap, m.f.opts.batch_invariant) else 16;
++        const adaptive = m.pass != null and try @import("draft/adapt_blk.zig").concurrent();
++        const profile: u64 = if (adaptive) (@as(u64, pack) << 32) | m.cfg.dspark_block else 0;
++        const want: calib_env.Shape = .{ .id = profile, .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @import("kv_pool_auto.zig").resolvedWindow(context, m.f.opts.limit) };
+         var cal = try calib_env.load(gpa, io, knobs, want, 64);
+         defer if (cal.path) |p| gpa.free(p);
+         if (cal.source == .measure) {
+@@ -226,7 +229,7 @@ pub const Served = struct {
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         errdefer s.arena.deinit();
+         const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
+-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
++        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), if (adaptive) pack else 64), slot_cap, slot_cap - 1);
+         errdefer s.cfg.deinit(gpa);
+         if (m.f.opts.format == .fitq2 and m.pass != null) {
+             const dense = @import("fitq2_dense.zig");
+@@ -243,7 +246,7 @@ pub const Served = struct {
+             std.log.info("dsv41 FITQ: up to {d} copied tokens per draft window", .{s.cfg.copy_cap.?});
+         }
+         errdefer if (s.x.pld) |codec| codec.encoder.destroy();
+-        s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
++        s.x.policy.depth.forward_rows = pack;
+         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
+         s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+         // the depth policy as booted (the reference's "DSpark on (depth ...)"): what a check reads from the log
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 038874c3..0d8a2716 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -26,9 +26,9 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_DRAFT_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole maximum draft graph count from 0 to 4294967295 (unset: 32)" },
+             .{ .name = "TF_DSV41_GRAPH_FLOOR", .scope = .dsv41, .kind = .word, .words = &.{ "shed", "hold" }, .fold = false, .forms = "shed or hold (unset or blank: shed)" },
+             .{ .name = "TF_DSV41_DSPARK_CONC_K", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0, scale CUDA drafts by active streams and the row budget instead of DRAFT_PLAIN_STREAMS)" },
+-            .{ .name = "TF_DSV41_DSPARK_CONC_B2", .scope = .dsv41, .kind = .u32, .max = 7, .blank_default = false, .forms = "0 to 7 CUDA proposals for 2 streams (requires DSPARK_CONC_K, default 5, include pending rows in ROWS_CAP)" },
+-            .{ .name = "TF_DSV41_DSPARK_CONC_B4", .scope = .dsv41, .kind = .u32, .max = 5, .blank_default = false, .forms = "0 to 5 CUDA proposals for 4 streams (requires DSPARK_CONC_K, default 3, include pending rows in ROWS_CAP)" },
+-            .{ .name = "TF_DSV41_DSPARK_CONC_B8", .scope = .dsv41, .kind = .u32, .max = 2, .blank_default = false, .forms = "0 to 2 CUDA proposals for 8 streams (requires DSPARK_CONC_K, default 1, include pending rows in ROWS_CAP)" },
++            .{ .name = "TF_DSV41_DSPARK_CONC_B2", .scope = .dsv41, .kind = .u32, .max = 7, .blank_default = false, .forms = "0 to 7 CUDA proposals for 2 streams (requires DSPARK_CONC_K, automatic by default, include pending rows in ROWS_CAP)" },
++            .{ .name = "TF_DSV41_DSPARK_CONC_B4", .scope = .dsv41, .kind = .u32, .max = 5, .blank_default = false, .forms = "0 to 5 CUDA proposals for 4 streams (requires DSPARK_CONC_K, automatic by default, include pending rows in ROWS_CAP)" },
++            .{ .name = "TF_DSV41_DSPARK_CONC_B8", .scope = .dsv41, .kind = .u32, .max = 2, .blank_default = false, .forms = "0 to 2 CUDA proposals for 8 streams (requires DSPARK_CONC_K, automatic by default, include pending rows in ROWS_CAP)" },
+             .{ .name = "TF_DSV41_DRAFT_CHAIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 runs the draft chain on the device; unset or blank: host chain)" },
+             .{ .name = "TF_DSV41_DRAFT_OVERLAP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial)" },
+             .{ .name = "TF_DSV41_DRAFT_CAPTURE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 captures each new draft pass key, default on with DSPARK_CONC_K and off otherwise, blank disables)" },

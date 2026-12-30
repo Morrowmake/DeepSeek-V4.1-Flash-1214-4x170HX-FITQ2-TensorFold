@@ -1,0 +1,153 @@
+From 047074caa33a825bc7ca35630a719aa16e3106aa Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Wed, 30 Dec 2026 15:36:14 +1100
+Subject: [PATCH] dsv41: bound queued warm_turns passes and cap uncached warm
+ gap
+
+---
+ zig/src/core/lane_host.zig                    |  1 +
+ zig/src/core/lane_host_warm.zig               | 72 +++++++++++++++++++
+ .../deepseek_v41/draft/warm_turns.zig         | 24 +++++++
+ 3 files changed, 97 insertions(+)
+
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 9ec50602..463dbf6f 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -262,6 +262,7 @@ pub const LaneHost = struct {
+             h.gpa.destroy(job);
+             return error.Busy;
+         };
++        @import("lane_host_warm.zig").pruneQueued(h, job);
+         h.load.started += 1;
+         h.wake.signal(h.io);
+     }
+diff --git a/zig/src/core/lane_host_warm.zig b/zig/src/core/lane_host_warm.zig
+index 2266fc40..651c5526 100644
+--- a/zig/src/core/lane_host_warm.zig
++++ b/zig/src/core/lane_host_warm.zig
+@@ -82,3 +82,75 @@ pub fn otherWork(h: *const LaneHost, job: *const Job) bool {
+     for (h.filling.items) |j| if (j != job) return true;
+     return h.foregroundWaiting() or h.core.activeCount() > 0;
+ }
++
++/// Maximum queued background warm passes kept when foreground work holds the queue.
++pub const max_queued_warm: usize = 4;
++
++/// Cancels older queued warm passes superseded by `newest` (prefix match) or past `max_queued_warm`.
++pub fn pruneQueued(h: *LaneHost, newest: *const Job) void {
++    if (!isWarm(newest)) return;
++    const ends = @import("lane_host_end.zig");
++    const std = @import("std");
++    const newer = newest.request.prompt;
++    var kept: usize = 0;
++    var idx: usize = h.queued.items.len;
++    while (idx > 0) {
++        idx -= 1;
++        const j = h.queued.items[idx];
++        if (!isWarm(j) or ends.cancelPending(h, j.id)) continue;
++        if (j == newest) {
++            kept += 1;
++            continue;
++        }
++        const older = j.request.prompt;
++        const same_ns = j.request.scope == newest.request.scope and j.request.cacheSalt() == newest.request.cacheSalt();
++        const superseded = same_ns and older.len <= newer.len and std.mem.eql(u32, older, newer[0..older.len]);
++        if (superseded or kept >= max_queued_warm) {
++            ends.queueCancelLocked(h, j.id);
++        } else {
++            kept += 1;
++        }
++    }
++}
++
++test "idle-only warm: pruneQueued cancels superseded prefix and enforces max_queued_warm" {
++    const std = @import("std");
++    const t = std.testing;
++    const api = @import("engine_api.zig");
++    const ends = @import("lane_host_end.zig");
++    var host: LaneHost = .{ .gpa = t.allocator, .io = t.io, .core = undefined, .info_ = .{ .lanes = 2, .warm_turns = true } };
++    defer {
++        for (host.queued.items) |j| t.allocator.destroy(j);
++        host.queued.deinit(t.allocator);
++        host.cancels.deinit(t.allocator);
++        host.admitted.deinit(t.allocator);
++        host.filling.deinit(t.allocator);
++    }
++    const p1 = [_]u32{ 1, 2, 3, 4 };
++    const p1_ext = [_]u32{ 1, 2, 3, 4, 5, 6 };
++    const p2 = [_]u32{ 10, 20 };
++    const p3 = [_]u32{ 30, 40 };
++    const p4 = [_]u32{ 50, 60 };
++    const p5 = [_]u32{ 70, 80 };
++    const reqs = [_]api.Request{
++        .{ .prompt = &p1, .max_tokens = 0, .background = true },
++        .{ .prompt = &p1_ext, .max_tokens = 0, .background = true },
++        .{ .prompt = &p2, .max_tokens = 0, .background = true },
++        .{ .prompt = &p3, .max_tokens = 0, .background = true },
++        .{ .prompt = &p4, .max_tokens = 0, .background = true },
++        .{ .prompt = &p5, .max_tokens = 0, .background = true },
++    };
++    const noop: api.Sink = .{ .ctx = undefined, .event = struct {
++        fn e(_: *anyopaque, _: api.Id, _: *const api.Event) void {}
++    }.e };
++    for (&reqs, 1..) |*r, id| {
++        const j = try t.allocator.create(Job);
++        j.* = .{ .host = &host, .id = id, .request = r, .sink = noop };
++        try host.queued.append(t.allocator, j);
++        pruneQueued(&host, j);
++    }
++    // id=1 superseded by id=2 (prefix); id=2 evicted when id=6 makes 5 active warm passes.
++    try t.expect(ends.cancelPending(&host, 1));
++    try t.expect(ends.cancelPending(&host, 2));
++    for ([_]api.Id{ 3, 4, 5, 6 }) |id| try t.expect(!ends.cancelPending(&host, id));
++}
+diff --git a/zig/src/families/deepseek_v41/draft/warm_turns.zig b/zig/src/families/deepseek_v41/draft/warm_turns.zig
+index f537bc7e..fbbb868f 100644
+--- a/zig/src/families/deepseek_v41/draft/warm_turns.zig
++++ b/zig/src/families/deepseek_v41/draft/warm_turns.zig
+@@ -18,6 +18,9 @@ pub const session_min: u64 = 64;
+ /// Default maximum tokens per interruptible warm chunk so foreground arrivals preempt promptly.
+ pub const default_chunk_rows: u64 = 256;
+ 
++/// Maximum uncached tail a background warm pass may prefill; larger gaps imply evicted prefixes.
++pub const max_warm_gap_rows: u64 = 4096;
++
+ pub const Outcome = enum {
+     none,
+     completed,
+@@ -262,6 +265,19 @@ fn runPieces(
+         return;
+     };
+ 
++    if (target_save - begun.at > max_warm_gap_rows) {
++        recorded.* = true;
++        note(stats, .{
++            .outcome = .yielded_idle,
++            .prompt_len = ids.len,
++            .reused_rows = begun.at,
++            .committed_at = begun.at,
++            .begin_ops = 1,
++            .retire_ops = 1,
++        });
++        return error.Yielded;
++    }
++
+     const step = chunkRows(x.opts.step_rows);
+     var pos: u64 = begun.at;
+     var last_saved_at: u64 = begun.at;
+@@ -344,3 +360,11 @@ fn runPieces(
+         .save_ops = attempted_saves.*,
+     });
+ }
++
++test "warm gap bound: caps uncached tail at max_warm_gap_rows" {
++    const t = std.testing;
++    const large_save = savePoint(8192, 0).?;
++    try t.expect(large_save > max_warm_gap_rows);
++    const small_save = savePoint(8192, 6144).?;
++    try t.expect(small_save - 6144 <= max_warm_gap_rows);
++}
+-- 
+2.54.0 (Apple Git-157)
+

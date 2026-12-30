@@ -1,0 +1,8 @@
+scripts/local.sh
+.runtime/
+__pycache__/
+*.pyc
+*.log
+.env
+.DS_Store
+.venv/

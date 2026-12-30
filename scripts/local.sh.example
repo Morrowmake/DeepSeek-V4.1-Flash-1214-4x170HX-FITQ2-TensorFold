@@ -1,0 +1,12 @@
+# Copy to scripts/local.sh, then chmod 600 scripts/local.sh. Shell variables take precedence.
+: "${MODEL_DIR:=$HOME/models/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw}"
+: "${HOST:=127.0.0.1}"
+: "${PORT:=8000}"
+: "${API_KEY:=}"
+: "${CONTEXT:=524288}"      # Default 512K per-request context (up to 1048576).
+: "${CONCURRENT_DRAFT:=1}"
+: "${DRAFT_1AG:=1}"
+: "${ROWS_CAP:=16}"
+: "${WKV_COMPACT:=1}"
+: "${EDIT_LEARNER:=1}"
+: "${DRAFT_DEPTH:=7}"       # 5, 6 or 7

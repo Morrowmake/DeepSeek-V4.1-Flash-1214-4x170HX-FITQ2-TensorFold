@@ -1,0 +1,9 @@
+# Recipe-only patch series
+
+These patches are applied on top of `patches/upstream/` for this serving recipe:
+
+1. `0001-concurrent-drafting.patch` — Grouped speculative drafting for 2–8 concurrent streams (`CONCURRENT_DRAFT=1` by default: `B2=7`, `B4=4`, `B8=2` within `ROWS_CAP=24`, scaling smoothly from `C1` through `C8` before falling back to plain decode above 8 streams; set `CONCURRENT_DRAFT=0` for strict `T=0` bit-identical multi-user plain decode).
+2. `0002-gumbel-direct-sampling.patch` — Opt-in direct on-GPU full-vocabulary Gumbel-Max sampling (`TF_DSV41_GUMBEL_DIRECT=1`, enabled by default in this recipe). Keeps DeepSeek's official `temperature=1.0, top_p=1.0` (`top_k=0`) full-vocabulary distribution at full GPU decode speed by skipping the redundant per-row CPU logit gather whenever all ranks agree on a valid finite GPU pick, while automatically falling back to host resolution for any `NaN`, `Inf`, or invalid row.
+3. `0003-bound-warm-turns.patch` — Bounds background `warm_turns` work after concurrent long-context sessions: deduplicates/prunes superseded queued warm passes (`max_queued_warm = 4` in `lane_host_warm.zig`) and aborts any warm pass whose uncached tail exceeds `4,096` tokens (`max_warm_gap_rows` in `draft/warm_turns.zig`) so evicted prefixes never trigger multi-minute idle re-prefill loops.
+4. `0004-adaptive-concurrent-drafting.patch` — Adaptive concurrent drafting across 1–16 streams driven by measured per-host verification and draft pass costs (`TF_DSV41_CALIB=zig`), unified neural+copy verification row budget, and separate adaptive calibration caches.
+5. `0005-int8-shortlist-drafting.patch` — Opt-in keyed `INT8` shortlist rollout (`TF_DSV41_DRAFT_1AG=1`) across `T >= 0` with keyed Gumbel-Max sampling, cutting draft pass latency while preserving target sampling exactness.

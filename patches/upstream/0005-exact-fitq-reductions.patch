@@ -1,0 +1,1027 @@
+From 4399410b8a9ab1bdbc71ae8a3e7b5feb59ef2c83 Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Wed, 30 Dec 2026 22:59:00 +1100
+Subject: [PATCH] Preserve solo FITQ reductions across concurrent verification
+ rows
+
+Keep the solo gate, up, shared-expert, pair, plain8, and attention reduction order across 1..16 verification rows using single-pass ordered five-way accumulation, and disable the 17..24-row prefill window so batched decode and prefill match solo execution.
+---
+ zig/kernels/cuda/fitq2_dec_fused_mlp.cuh      |  23 +--
+ zig/kernels/cuda/fitq2_fused_mlp.cu           |   2 +-
+ zig/kernels/cuda/fitq2_moe_fused.cuh          |  46 ++++--
+ zig/src/core/contract/fitq2_cuda_records.zig  |   9 +-
+ zig/src/cuda/fitq2_dense.zig                  |  23 ++-
+ zig/src/cuda/fitq2_fused.zig                  |   8 +-
+ zig/src/cuda/fitq2_moe.zig                    |  17 +-
+ zig/src/families/deepseek_v41/batch.zig       |  12 +-
+ zig/src/families/deepseek_v41/batch_graph.zig |   3 +-
+ zig/src/families/deepseek_v41/block.zig       |   1 -
+ zig/src/families/deepseek_v41/block_moe.zig   |   5 +-
+ .../families/deepseek_v41/fitq2_decode.zig    | 147 +++++++++++++++---
+ zig/src/families/deepseek_v41/fitq2_dense.zig |  26 +---
+ zig/src/families/deepseek_v41/fitq2_moe.zig   |  25 ++-
+ zig/src/families/deepseek_v41/graphs.zig      |   2 +-
+ .../families/deepseek_v41/kernels_fitq2.zig   |   2 +-
+ .../deepseek_v41/kernels_replay_ops.zig       |   2 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |   2 +-
+ zig/src/families/deepseek_v41/rowmode.zig     |   5 +-
+ zig/tests/cuda/fitq2_dec_imma.zig             |  78 ++++++++++
+ zig/tests/cuda/fitq2_moe_decode.cu            |  11 +-
+ zig/tests/cuda/fitq2_small.cu                 |  14 +-
+ 22 files changed, 341 insertions(+), 122 deletions(-)
+
+diff --git a/zig/kernels/cuda/fitq2_dec_fused_mlp.cuh b/zig/kernels/cuda/fitq2_dec_fused_mlp.cuh
+index e2c30720..bb9f2540 100644
+--- a/zig/kernels/cuda/fitq2_dec_fused_mlp.cuh
++++ b/zig/kernels/cuda/fitq2_dec_fused_mlp.cuh
+@@ -65,8 +65,7 @@ FQ2_DEV void gate_up(const Params& a) {
+         const int idx = 32 * m + (lane ^ ((m >> 1) & 3));
+         auto step = [&](int k, float4 v) { return scaled(tmp[which].dots[k][idx], x[k][m].scale, v); };
+         float4 v = step(0, {});
+-        if (NT != 2) v = add(step(2, v), step(3, step(1, {})));
+-        else v = step(3, step(2, step(1, v)));
++        v = add(step(2, v), step(3, step(1, {})));
+         st_cg4_f32(y.acc + (split * total + row0 + m) * y.n128 + tile * 128 + lane * 4, v);
+     }
+     __syncthreads();
+@@ -108,15 +107,17 @@ FQ2_DEV void gate_up(const Params& a) {
+ // Mirror the two down splits including the odd first half for a 640-wide shard.
+ template<int NT>
+ FQ2_DEV void down(const Params& a) {
+-    constexpr int T = NT == 0 ? 1 : NT * 8;
+-    const int rows = NT == 0 ? 1 : a.rows;
+-    __shared__ float4 d[NT != 2 ? 6 : 5][T * 32];
++    // Both eight-row banks use the solo half-block split, including the middle block at width 640.
++    constexpr int T = NT == 0 ? 1 : 8;
++    const int first = NT == 2 ? (blockIdx.x % 2) * 8 : 0;
++    const int rows = NT == 0 ? 1 : NT == 1 ? a.rows : min(8, a.rows - first);
++    __shared__ float4 d[6][T * 32];
+     const Projection& p = a.p[2];
+     const Seg2& s = p.matrix;
+-    const int tile = blockIdx.x, b = threadIdx.x / 128, n = s.kt / 2;
++    const int tile = NT == 2 ? blockIdx.x / 2 : blockIdx.x, b = threadIdx.x / 128, n = s.kt / 2;
+     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+-    const auto* blocks = reinterpret_cast<const Block*>(p.bias);
+-    const bool odd = NT != 2 && n == 5;
++    const auto* blocks = reinterpret_cast<const Block*>(p.bias) + first * n;
++    const bool odd = n == 5;
+     const int k = odd && b > 2 ? b - 1 : b;
+     const int row = tile * 128 + 4 * lane;
+     float4 sv;
+@@ -127,7 +128,7 @@ FQ2_DEV void down(const Params& a) {
+     }
+     __shared__ float2 sb[5][T];
+     if (warp % 4 == 0 && b < n && lane < rows) sb[b][lane] = make_float2(blocks[lane * n + b].scale, blocks[lane * n + b].bias);
+-    project<NT == 0 ? 1 : NT, true>(p, tile, k, rows, blocks + k, n, d[b], odd && k == 2 ? b - 2 : -1, []() {});
++    project<1, true>(p, tile, k, rows, blocks + k, n, d[b], odd && k == 2 ? b - 2 : -1, []() {});
+     __syncthreads();
+     if (warp >= rows) return;
+     float xw = 0.f;
+@@ -138,7 +139,7 @@ FQ2_DEV void down(const Params& a) {
+     auto step = [&](int k, float4 v) { return scaled(d[k][idx], sb[k - (odd && k > 2)][warp].x, v); };
+     auto pair = [&](int k) {
+         const float4 v = step(k, {});
+-        return NT != 2 ? add(v, step(k + 1, {})) : step(k + 1, v);
++        return add(v, step(k + 1, {}));
+     };
+     float4 z;
+     if (n == 4) z = add(pair(0), pair(2));
+@@ -150,7 +151,7 @@ FQ2_DEV void down(const Params& a) {
+     out.bo = 128;
+     out.N = cols;
+     out.g = s.g;
+-    epi_a8_rows2(out, warp, row, sv, mask, fmul(s.c, xw), lane, z);
++    epi_a8_rows2(out, first + warp, row, sv, mask, fmul(s.c, xw), lane, z);
+ }
+ 
+ }  // namespace tf_fitq2::small
+diff --git a/zig/kernels/cuda/fitq2_fused_mlp.cu b/zig/kernels/cuda/fitq2_fused_mlp.cu
+index 19dccb63..095fcc6d 100644
+--- a/zig/kernels/cuda/fitq2_fused_mlp.cu
++++ b/zig/kernels/cuda/fitq2_fused_mlp.cu
+@@ -25,7 +25,7 @@ FITQ2_SMALL(shared_mlp_bf16, gate_up, 1, 512)
+ FITQ2_SMALL(shared_mlp_bf16, gate_up, 2, 512)
+ 
+ FITQ2_SMALL(shared_down, down, 1, 768)
+-FITQ2_SMALL(shared_down, down, 2, 640)
++FITQ2_SMALL(shared_down, down, 2, 768)
+ 
+ extern "C" __global__ void __launch_bounds__(768) tf_fitq2_shared_mlp_bf16_0(const __grid_constant__ Params args) {
+     tf_fitq2::small::gate_up<0>(args);
+diff --git a/zig/kernels/cuda/fitq2_moe_fused.cuh b/zig/kernels/cuda/fitq2_moe_fused.cuh
+index 7ee1fb48..cbe9ba50 100644
+--- a/zig/kernels/cuda/fitq2_moe_fused.cuh
++++ b/zig/kernels/cuda/fitq2_moe_fused.cuh
+@@ -170,8 +170,8 @@ FQ2_DEV unsigned* moe2_projection_counters(const MoeFusedWs& ws, int m) {
+ }
+ 
+ // Each projection keeps both alternating FP32 accumulators. The second arrival packs the down input.
+-extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq2_moe_plain(
+-        const __grid_constant__ MoeFusedArgs2 a) {
++template <int Splits>
++FQ2_DEV void moe2_paired_gate(const MoeFusedArgs2& a) {
+     extern __shared__ uint4 mf_plain_sm[];
+     __shared__ MfKArgs ka;
+     __shared__ unsigned last;
+@@ -186,15 +186,31 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq2_moe_plain(
+     const int* toks = s_ws.exp_toks + ai * 16;
+     const int nsub = proj.count;
+     float* tile = reinterpret_cast<float*>(mf_plain_sm);
+-    if (!tid) {
+-        ka = {reinterpret_cast<const uint8_t*>(proj.weight), toks, s_ws.xq_gu, s_ws.xscale_gu,
+-              80, pb + side * nb_h, 0, 80, nsub, 5120, 40, 16};
++    // Replay the solo K ranges in order, keeping both output rows per warp in registers.
++    constexpr int length = 80 / Splits;
++    float4 sum[2] = {};
++#pragma unroll 1
++    for (int k = 0; k < Splits; ++k) {
++        if (!tid) {
++            ka = {reinterpret_cast<const uint8_t*>(proj.weight), toks, s_ws.xq_gu, s_ws.xscale_gu,
++                  80, pb + side * nb_h, k * length, (k + 1) * length, nsub, 5120, 40, 16};
++        }
++        __syncthreads();
++        moe2_dispatch<10, 309>(proj.code, &ka, tile, tid, nsub <= 3);
++#pragma unroll
++        for (int t = 0; t < 2; ++t) {
++            const int tok = wr + 4 * t;
++            if (tok >= nsub) continue;
++            const float4 v = moe2_result(tile, tok, lane, nsub <= 3);
++            auto& x = sum[t];
++            x = k == 0 ? v : make_float4(fadd(x.x, v.x), fadd(x.y, v.y), fadd(x.z, v.z), fadd(x.w, v.w));
++        }
++        if constexpr (Splits > 1) __syncthreads();
+     }
+-    __syncthreads();
+-    moe2_dispatch<10, 309>(proj.code, &ka, tile, tid, nsub <= 3);
+-    for (int tok = wr; tok < nsub; tok += 4) {
+-        const float4 v = moe2_result(tile, tok, lane, nsub <= 3);
+-        st_cg4_f32(s_ws.sk_acc + pairs[tok] * slot + (side ? ur0 : gr0), v);
++#pragma unroll
++    for (int t = 0; t < 2; ++t) {
++        const int tok = wr + 4 * t;
++        if (tok < nsub) st_cg4_f32(s_ws.sk_acc + pairs[tok] * slot + (side ? ur0 : gr0), sum[t]);
+     }
+     __syncthreads();
+     if (!tid) {
+@@ -237,6 +253,16 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq2_moe_plain(
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq2_moe_plain(
++        const __grid_constant__ MoeFusedArgs2 a) {
++    moe2_paired_gate<1>(a);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq2_moe_verify(
++        const __grid_constant__ MoeFusedArgs2 a) {
++    moe2_paired_gate<5>(a);
++}
++
+ // Gate and up use separate groups of four warps. Both projections share the same reduction and activation.
+ template <int MAX_CODE>
+ FQ2_DEV void moe2_gu_swiglu_body(const MoeFusedArgs2& a) {
+diff --git a/zig/src/core/contract/fitq2_cuda_records.zig b/zig/src/core/contract/fitq2_cuda_records.zig
+index 05488f9c..54db6f90 100644
+--- a/zig/src/core/contract/fitq2_cuda_records.zig
++++ b/zig/src/core/contract/fitq2_cuda_records.zig
+@@ -154,7 +154,7 @@ pub const cuda = [_]R{
+     rec("fitq2_fused_mlp", "tf_fitq2_dec3_bf16_1", 512, 0, false, .{ .{ .regs = 52, .static = 20996, .bound = 512 }, .{ .regs = 52, .static = 20996, .bound = 512 }, .{ .regs = 52, .static = 20996, .bound = 512 }, .{ .regs = 52, .static = 20996, .bound = 512 }, .{ .regs = 52, .static = 20996, .bound = 512 } }),
+     rec("fitq2_fused_mlp", "tf_fitq2_dec3_bf16_2", 512, 0, false, .{ .{ .regs = 60, .static = 41988, .bound = 512 }, .{ .regs = 64, .static = 41988, .bound = 512 }, .{ .regs = 64, .static = 41988, .bound = 512 }, .{ .regs = 64, .static = 41988, .bound = 512 }, .{ .regs = 64, .static = 41988, .bound = 512 } }),
+     rec("fitq2_fused_mlp", "tf_fitq2_shared_down_1", 768, 0, false, .{ .{ .regs = 50, .static = 24896, .bound = 768 }, .{ .regs = 50, .static = 24896, .bound = 768 }, .{ .regs = 50, .static = 24896, .bound = 768 }, .{ .regs = 50, .static = 24896, .bound = 768 }, .{ .regs = 50, .static = 24896, .bound = 768 } }),
+-    rec("fitq2_fused_mlp", "tf_fitq2_shared_down_2", 640, 0, false, .{ .{ .regs = 64, .static = 41600, .bound = 640 }, .{ .regs = 66, .static = 41600, .bound = 640 }, .{ .regs = 66, .static = 41600, .bound = 640 }, .{ .regs = 66, .static = 41600, .bound = 640 }, .{ .regs = 66, .static = 41600, .bound = 640 } }),
++    rec("fitq2_fused_mlp", "tf_fitq2_shared_down_2", 768, 0, false, .{ .{ .regs = 56, .static = 24896, .bound = 768 }, .{ .regs = 56, .static = 24896, .bound = 768 }, .{ .regs = 56, .static = 24896, .bound = 768 }, .{ .regs = 53, .static = 24896, .bound = 768 }, .{ .regs = 53, .static = 24896, .bound = 768 } }),
+     rec("fitq2_fused_mlp", "tf_fitq2_shared_mlp_bf16_0", 768, 0, false, .{ .{ .regs = 72, .static = 7800, .bound = 768 }, .{ .regs = 72, .static = 7800, .bound = 768 }, .{ .regs = 72, .static = 7800, .bound = 768 }, .{ .regs = 63, .static = 7800, .bound = 768 }, .{ .regs = 63, .static = 7800, .bound = 768 } }),
+     rec("fitq2_fused_mlp", "tf_fitq2_shared_mlp_bf16_1", 512, 0, false, .{ .{ .regs = 63, .static = 37380, .bound = 512 }, .{ .regs = 64, .static = 37380, .bound = 512 }, .{ .regs = 64, .static = 37380, .bound = 512 }, .{ .regs = 64, .static = 37380, .bound = 512 }, .{ .regs = 64, .static = 37380, .bound = 512 } }),
+     rec("fitq2_fused_mlp", "tf_fitq2_shared_mlp_bf16_2", 512, 0, false, .{ .{ .regs = 64, .static = 37380, .bound = 512 }, .{ .regs = 71, .static = 37380, .bound = 512 }, .{ .regs = 71, .static = 37380, .bound = 512 }, .{ .regs = 64, .static = 37380, .bound = 512 }, .{ .regs = 64, .static = 37380, .bound = 512 } }),
+@@ -448,6 +448,13 @@ pub const cuda = [_]R{
+         .{ .regs = 128, .static = 80, .bound = 128 },
+         .{ .regs = 128, .static = 80, .bound = 128 },
+     }),
++    rec("fitq2_moe", "tf_fitq2_moe_verify", 128, 4224, false, .{
++        .{ .regs = 123, .static = 80, .bound = 128 },
++        .{ .regs = 123, .static = 80, .bound = 128 },
++        .{ .regs = 123, .static = 80, .bound = 128 },
++        .{ .regs = 128, .static = 80, .bound = 128 },
++        .{ .regs = 128, .static = 80, .bound = 128 },
++    }),
+     rec("fitq2_moe", "tf_fitq2_moe_gu_swiglu_L", 256, 8448, false, .{
+         .{ .regs = 128, .static = 144, .bound = 256 },
+         .{ .regs = 128, .static = 144, .bound = 256 },
+diff --git a/zig/src/cuda/fitq2_dense.zig b/zig/src/cuda/fitq2_dense.zig
+index 1f208a47..8ad7a089 100644
+--- a/zig/src/cuda/fitq2_dense.zig
++++ b/zig/src/cuda/fitq2_dense.zig
+@@ -34,13 +34,34 @@ pub fn run(
+     const blocks: u32 = @intCast(last.b0 + @divExact(last.n128, 128));
+     const route = pickRoute(code, rows, tab != 0 and segs_dev != 0);
+     switch (route) {
+-        .decode => try k.decode(s, code, segs, rows),
++        .decode => try ordered(k, s, code, segs, rows),
+         .pre_4w64 => try k.pre4w64(s, code, segs, rows, 1, sk_buf, sk_cnt),
+         .pre_8w128 => try k.pre8w128(s, code, segs, segs_dev, rows),
+         .pre_once => try k.preOnce(s, code, segs_dev, @intCast(segs.len), blocks, rows, tab, kt_stride),
+     }
+ }
+ 
++// Above sixteen rows keep <=16-row tiles so every projection preserves its small-batch FP32 reduction order.
++fn ordered(k: *const fq2.Kernels2, stream: Stream, code: host.Code, segs: []const host.Seg2, rows: u32) !void {
++    if (rows <= 16) return k.decode(stream, code, segs, rows);
++    var table = try host.SegTab2.of(segs);
++    const tile = table.s[0..segs.len];
++    var first: u32 = 0;
++    while (first < rows) : (first += 16) {
++        for (tile, segs) |*dst, src| {
++            dst.out = src.out + @as(u64, @intCast(src.ldo)) * first * 2;
++            if (src.tok_in != 0) {
++                dst.tok_in = src.tok_in + first * 4;
++                continue;
++            }
++            dst.xq = src.xq + @as(u64, @intCast(src.ldx)) * first;
++            dst.xscale = src.xscale + @as(u64, @intCast(src.ldm)) * first * 4;
++            dst.xwsum = src.xwsum + first * 4;
++        }
++        try k.decode(stream, code, tile, @min(rows - first, 16));
++    }
++}
++
+ test "fitq2_dense: route selection covers decode, 4w64, 8w128, and preOnce" {
+     try std.testing.expectEqual(Route.decode, pickRoute(.fq3, 1, true));
+     try std.testing.expectEqual(Route.decode, pickRoute(.fq6, 64, true));
+diff --git a/zig/src/cuda/fitq2_fused.zig b/zig/src/cuda/fitq2_fused.zig
+index e3a14724..738aee2e 100644
+--- a/zig/src/cuda/fitq2_fused.zig
++++ b/zig/src/cuda/fitq2_fused.zig
+@@ -201,8 +201,8 @@ pub const Kernels = struct {
+             .block = .{ .x = 512 },
+         }, stream, &args);
+         try launch.launch(self.down[slot - 1], .{
+-            .grid = .{ .x = cols / 128 },
+-            .block = .{ .x = if (slot != 2 and h == 640) 768 else h },
++            .grid = .{ .x = cols / 128 * slot },
++            .block = .{ .x = if (h == 640) 768 else h },
+         }, stream, &args);
+     }
+ };
+@@ -317,8 +317,8 @@ test "decode and both shared paths use the supplied stream and private counter r
+     op.cooperative_single = true;
+     try k.shared(stream, input, op, ws);
+     try std.testing.expectEqual(4, Mock.calls);
+-    try std.testing.expectEqualSlices(u32, &.{ 150, 100, 40, 50 }, &Mock.grids);
+-    try std.testing.expectEqualSlices(u32, &.{ 512, 512, 640, 768 }, &Mock.blocks);
++    try std.testing.expectEqualSlices(u32, &.{ 150, 100, 80, 50 }, &Mock.grids);
++    try std.testing.expectEqualSlices(u32, &.{ 512, 512, 768, 768 }, &Mock.blocks);
+ 
+     var pair = [_]Projection{ p, p };
+     for (&pair, [_]u32{ 1280, 512 }) |*item, n| {
+diff --git a/zig/src/cuda/fitq2_moe.zig b/zig/src/cuda/fitq2_moe.zig
+index 15b04ebe..e359c251 100644
+--- a/zig/src/cuda/fitq2_moe.zig
++++ b/zig/src/cuda/fitq2_moe.zig
+@@ -240,6 +240,7 @@ fn align128(v: usize) usize {
+ }
+ 
+ pub const verify_rows = 8;
++pub const expert_rows = 16;
+ 
+ fn nksGuFor(m: i32, top_k: i32, nb_k: u32, verify: bool) u32 {
+     const limit: i32 = if (verify) verify_rows else 6;
+@@ -345,7 +346,8 @@ fn groupedDown(cls: host.WidthClass, args: FusedArgs, part: Part) bool {
+ 
+ // Keep both K chains of a projection in one block. The two blocks meet at the SwiGLU input.
+ fn pairedGate(sm80: bool, cls: host.WidthClass, args: FusedArgs, part: Part, verify: bool) bool {
+-    return sm80 and !verify and args.m >= 7 and args.m <= 16 and args.num_experts == 384 and
++    const eligible = if (verify) args.m > verify_rows else sm80 and args.m >= 7;
++    return eligible and args.m <= expert_rows and args.num_experts == 384 and
+         args.bo_gu == 128 and args.rot_in_dn == 128 and groupedDown(cls, args, part);
+ }
+ 
+@@ -355,7 +357,8 @@ pub fn launchPart(k: *const fq2.Kernels2, s: Stream, cls: host.WidthClass, args:
+ }
+ 
+ pub fn launchRows(k: *const fq2.Kernels2, s: Stream, cls: host.WidthClass, args: FusedArgs, part: Part, verify: bool) !void {
+-    if (verify and (args.m > verify_rows or (part != .full and part != .experts))) return error.FitqShape;
++    if (verify and (part != .full and part != .experts)) return error.FitqShape;
++    if (verify and args.m > verify_rows and !pairedGate(k.direct_sm80, cls, args, part, true)) return error.FitqShape;
+     if (args.m <= 0 or args.m > 24 or args.top_k <= 0 or args.top_k > 16 or
+         args.m * args.top_k > @as(i32, if (args.m > 16) 144 else 128))
+         return error.FitqShape;
+@@ -394,7 +397,7 @@ pub fn launchRows(k: *const fq2.Kernels2, s: Stream, cls: host.WidthClass, args:
+         try launch.launch(k.moe_prep_fn, .{ .grid = .{ .x = prep_grid }, .block = .{ .x = 1024 } }, s, &a);
+     }
+     if (pairedGate(k.direct_sm80, cls, args, part, verify)) {
+-        const gate = try k.moe_mod.function("tf_fitq2_moe_plain");
++        const gate = try k.moe_mod.function(if (verify) "tf_fitq2_moe_verify" else "tf_fitq2_moe_plain");
+         try launch.launch(
+             gate,
+             .{ .grid = .{ .x = nb_h * 2, .y = max_act }, .block = .{ .x = 128 }, .shared = gu_swiglu_smem_bytes / 2 },
+@@ -446,7 +449,7 @@ test "verification keeps the solo split count within the routed pair capacity" {
+     try std.testing.expectEqual(1, nksGuFor(9, 4, 40, true));
+ }
+ 
+-test "paired projections apply only to plain grouped decode above six rows" {
++test "paired projections replay solo splits for wide verification" {
+     var args: FusedArgs = .{
+         .k = 5120,
+         .h_local = 512,
+@@ -461,9 +464,13 @@ test "paired projections apply only to plain grouped decode above six rows" {
+     for (1..17) |m| {
+         args.m = @intCast(m);
+         try std.testing.expectEqual(m > 6, pairedGate(true, .M, args, .full, false));
+-        try std.testing.expect(!pairedGate(true, .M, args, .experts, true));
++        try std.testing.expectEqual(m > 8, pairedGate(true, .M, args, .experts, true));
+         try std.testing.expect(!pairedGate(true, .M, args, .prepare, false));
+     }
++    args.m = 17;
++    try std.testing.expect(!pairedGate(true, .M, args, .experts, true));
++    args.m = 16;
++    try std.testing.expect(!pairedGate(true, .H, args, .experts, true));
+     args.h_local = 640;
+     try std.testing.expect(pairedGate(true, .L, args, .experts, false));
+     try std.testing.expect(!pairedGate(false, .M, args, .experts, false));
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 04e1d212..fe63a212 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -196,13 +196,8 @@ pub const Batch = struct {
+         const a = f.arena.allocator();
+         for (rowtab.buckets) |R| {
+             if (R > cap) break;
+-            var opts = rowOptions(f);
+-            for ([_]bool{ false, true }) |verify| {
+-                if (verify and (opts.format != .fitq2 or !@import("fitq2_dense.zig").extendedRows(R))) break;
+-                opts.verify_direct = verify;
+-                const cs = try block.emit(a, f.cfg, f.widths, opts, try f.backbone(a), R, f.opts.limit - R, true);
+-                try p.add(try rowmode.transform(a, cs, R, .{ .slots = nslots, .rmax = cap, .pts = k.slot.max_pages }));
+-            }
++            const cs = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), R, f.opts.limit - R, true);
++            try p.add(try rowmode.transform(a, cs, R, .{ .slots = nslots, .rmax = cap, .pts = k.slot.max_pages }));
+         }
+     }
+ 
+@@ -273,8 +268,7 @@ pub const Batch = struct {
+         try b.tab.stage(r.stream, mix, ids, R, b.ss.n);
+         pt.mark(.rowtab);
+         try b.stageEngram(mix, ids, R);
+-        var key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow) };
+-        key.verify_direct = f.opts.format == .fitq2 and @import("fitq2_dense.zig").verifyDirect(mix, R);
++        const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow) };
+         const cs = try b.program(key, s);
+         pt.mark(.program);
+         b.lap(&tp, &b.stats.stage_ns);
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index 4fd12b2f..0134d02e 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -46,8 +46,7 @@ pub fn program(b: *Batch, key: graphs.Key, s: graphs.Settings) ![]const calls.Ca
+     const f = b.f;
+     const a = f.arena.allocator();
+     const start = graphs.emitStart(key.rows, key.ctx, s, @intCast(f.opts.limit));
+-    var opts = rowOptions(f);
+-    opts.verify_direct = key.verify_direct;
++    const opts = rowOptions(f);
+     const one = try block.emit(a, f.cfg, f.widths, opts, try f.backbone(a), key.rows, start, true);
+     const cs = try rowmode.transform(a, one, key.rows, .{ .slots = b.ss.n, .rmax = b.cap, .pts = f.kv.?.slot.max_pages });
+     try b.taps_at.put(b.gpa, key, run.lastTaps(cs));
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 7c8e35f5..276786ae 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -64,7 +64,6 @@ pub const Options = struct {
+     branch_rows: i64 = 64,
+     index_pages: bool = false,
+     engram_wkv: bool = false,
+-    verify_direct: bool = false,
+     /// TF_DSV41_MHC_DEFER (with `r1`): its coefficient launch on the deferred stream, joined by the next mHC call
+     mhc_defer: bool = false,
+     /// TF_DSV41_MHC_DEFER_AT=exchange: deferred launches held to the next exchange; _ROWS: only up to that many rows
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 1360598b..bdb55989 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -166,7 +166,10 @@ pub fn moe(e: *E, L: u32) !void {
+     if (e.o.format == .fitq2) {
+         const is_bb = e.cfg.isBackbone(L);
+         const moe_out = if (is_bb) try e.buf("L.moe", .{}, .bf16, &.{ n, D }) else try e.buf("L.moe", .{}, .f32, &.{ n, D });
+-        return @import("fitq2_moe.zig").body(e, L, n, try e.buf("w.out", .{}, .bf16, &.{ n, D }), "bias", moe_out);
++        const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
++        if (is_bb and e.o.rows and n <= 64 and e.cfg.expertsOf(L).topk == 6)
++            return @import("fitq2_decode.zig").experts(e, L, x, moe_out);
++        return @import("fitq2_moe.zig").body(e, L, n, x, "bias", moe_out);
+     }
+     const backbone = e.cfg.isBackbone(L);
+     // the router folds kit rounding + grouping into its tail when no prune follows; with `r1` it folds the prune too
+diff --git a/zig/src/families/deepseek_v41/fitq2_decode.zig b/zig/src/families/deepseek_v41/fitq2_decode.zig
+index f8a2fafd..42b2f797 100644
+--- a/zig/src/families/deepseek_v41/fitq2_decode.zig
++++ b/zig/src/families/deepseek_v41/fitq2_decode.zig
+@@ -35,16 +35,35 @@ fn supported(m: Meta) bool {
+ }
+ 
+ pub fn pair(e: *E, ps: []const E.Proj, ms: []const Meta) !bool {
+-    if (ps.len < 2 or e.n > 16 or e.n < 1 or !@import("release_dense.zig").sameInput(ps[0].x, ps[1].x)) return false;
++    const max_rows: i64 = if (e.o.rows) 64 else 16;
++    if (ps.len < 2 or e.n > max_rows or e.n < 1 or ps[0].x.t.dt != .bf16 or
++        !@import("release_dense.zig").sameInput(ps[0].x, ps[1].x)) return false;
+     for (ps[0..2], ms[0..2]) |p, m| {
+         if (!supported(m) or m.code != .plain8 or m.k != 5120 or p.col != 0 or p.y.t.dt != .bf16) return false;
+     }
+     if (fq.host.rows128(ms[0].n) + fq.host.rows128(ms[1].n) > 24 * 128) return false;
+     const a = try matrix(e, ps[0].w, ms[0]);
+     const b = try matrix(e, ps[1].w, ms[1]);
+-    try e.ext(fd.ext ++ ".pair", &([_]Arg{
+-        ps[0].x, try scratch(e), try signs(e, ps[0].w, ms[0]), ps[0].y, try signs(e, ps[1].w, ms[1]), ps[1].y,
+-    } ++ a ++ b));
++    const sc = try scratch(e);
++    const s0 = try signs(e, ps[0].w, ms[0]);
++    const s1 = try signs(e, ps[1].w, ms[1]);
++    var first: i64 = 0;
++    while (first < e.n) : (first += 16) {
++        const rows = @min(e.n - first, 16);
++        const x = if (first == 0 and rows == e.n)
++            ps[0].x
++        else
++            try e.view(ps[0].x.t.role, .bf16, &.{ rows, 5120 }, ps[0].x.t.stride, ps[0].x.t.offset + first * ps[0].x.t.stride[0] * 2);
++        const y0 = if (first == 0 and rows == e.n)
++            ps[0].y
++        else
++            try e.view(ps[0].y.t.role, .bf16, &.{ rows, ms[0].n }, ps[0].y.t.stride, ps[0].y.t.offset + first * ps[0].y.t.stride[0] * 2);
++        const y1 = if (first == 0 and rows == e.n)
++            ps[1].y
++        else
++            try e.view(ps[1].y.t.role, .bf16, &.{ rows, ms[1].n }, ps[1].y.t.stride, ps[1].y.t.offset + first * ps[1].y.t.stride[0] * 2);
++        try e.ext(fd.ext ++ ".pair", &([_]Arg{ x, sc, s0, y0, s1, y1 } ++ a ++ b));
++    }
+     return true;
+ }
+ 
+@@ -94,6 +113,27 @@ pub fn shared(e: *E, L: u32, n: i64, h: i64, x: Arg, limit: f64, window: bool) !
+     return y;
+ }
+ 
++// A top-six verification tile fits 96 routes and keeps the five gate/up splits of one token.
++pub fn experts(e: *E, layer: u32, x: Arg, y: Arg) !void {
++    const rows = e.n;
++    defer e.n = rows;
++    const d: i64 = e.cfg.hidden;
++    const meta = e.w.fitq2_moe.get(layer) orelse return error.NoFitq2Meta;
++    const h = meta.width orelse (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
++    const wide = d == 5120 and (h == 512 or h == 640) and e.cfg.expertsOf(layer).count == 384 and
++        meta.gu_rot_out == 128 and meta.dn_rot_out == 128 and
++        (meta.gu_class == .L or meta.gu_class == .M) and (meta.dn_class == .L or meta.dn_class == .M);
++    const tile: i64 = if (wide) fq.moe.expert_rows else fd.verify_rows;
++    var first: i64 = 0;
++    while (first < rows) : (first += tile) {
++        e.n = @min(rows - first, tile);
++        const offset = first * d * 2;
++        const src = try e.view(x.t.role, .bf16, &.{ e.n, d }, x.t.stride, x.t.offset + offset);
++        const dst = try e.view(y.t.role, .bf16, &.{ e.n, d }, y.t.stride, y.t.offset + offset);
++        try @import("fitq2_moe.zig").body(e, layer, e.n, src, "bias", dst);
++    }
++}
++
+ fn matrixView(x: Arg, rows: i64, cols: i64, pitch: i64) bool {
+     return x.t.dt == .bf16 and x.t.shape.len == 2 and x.t.shape[0] == rows and x.t.shape[1] == cols and
+         x.t.stride[0] == pitch and x.t.stride[1] == 1 and @mod(x.t.offset, 16) == 0;
+@@ -230,16 +270,15 @@ test "FITQ attention packs query and output rows only inside the supported decod
+             .rot_out = 128,
+         });
+     }
+-    for ([_]i64{ 1, 6, 7, 8, 9, 16, 17, 8, 7, 8, 4, 8, 16 }, 0..) |rows, i_case| {
++    for ([_]i64{ 1, 6, 7, 8, 9, 16, 17, 12, 20, 24, 4, 8, 16 }, 0..) |rows, i_case| {
+         const trace = i_case == 7;
+-        const verify = i_case == 8 or i_case == 9;
+         var e: E = .{
+             .a = a,
+             .cfg = &cfg,
+             .w = &widths,
+             .start = 0,
+             .n = rows,
+-            .o = .{ .format = .fitq2, .world = 4, .rows = true, .branches = true, .trace = trace, .taps = i_case >= 10, .verify_direct = verify },
++            .o = .{ .format = .fitq2, .world = 4, .rows = true, .branches = true, .trace = trace, .taps = i_case >= 10 },
+         };
+         try e.attention(0);
+         var found: [5]usize = @splat(0);
+@@ -253,14 +292,14 @@ test "FITQ attention packs query and output rows only inside the supported decod
+                 }
+             }
+         }
+-        const want: [5]usize = if (rows <= 6 or verify)
++        const want: [5]usize = if (rows <= fd.verify_rows)
+             .{ 1, 0, 0, 0, 0 }
+         else if (trace)
+             .{ 0, 1, 0, 0, 1 }
+         else if (rows <= 16)
+             .{ 0, 1, 1, 1, 0 }
+         else
+-            .{ 0, 0, 0, 0, 5 };
++            .{ 0, 0, 0, 0, 4 };
+         try t.expectEqualSlices(usize, &want, &found);
+     }
+ }
+@@ -289,19 +328,83 @@ test "wide shared expert runs before the routed join and batch invariance keeps
+             try @import("fitq2_moe.zig").body(&e, 0, n, x, "bias", y);
+             const cs = e.out.items;
+             const last = cs[cs.len - 1];
+-            if (mode == 1) {
+-                try t.expectEqualStrings(fd.ext ++ ".combine", last.name);
+-                for (cs) |c| try t.expect(!std.mem.eql(u8, c.name, fd.ext ++ ".routed"));
+-                continue;
+-            }
+-            try t.expect(cs[0].side and cs[0].fork);
+-            for (cs[0 .. cs.len - 2]) |c| try t.expect(c.side and !c.join);
+-            const prep = cs[cs.len - 2];
+-            try t.expect(!prep.side and !prep.join);
+-            try t.expectEqualStrings(fd.ext ++ ".route_prep", prep.name);
+-            try t.expect(last.join and !last.side);
+-            try t.expectEqualStrings(fd.ext ++ ".routed", last.name);
+-            try t.expectEqual(n, last.args[6].arg.t.shape[0]);
++            try t.expectEqualStrings(fd.ext ++ ".combine", last.name);
++            for (cs) |c| try t.expect(!std.mem.eql(u8, c.name, fd.ext ++ ".routed"));
+         };
+     }
+ }
++
++fn checkTiles(cs: []const @import("block_calls.zig").Call, rows: i64) !void {
++    var first: i64 = 0;
++    for (cs) |op| {
++        if (std.mem.eql(u8, op.name, fd.ext ++ ".routed")) return error.WrongReduction;
++        if (!std.mem.eql(u8, op.name, fd.ext ++ ".routed_verify")) continue;
++        const n = @min(rows - first, 16);
++        if (n <= 0) return error.WrongTile;
++        for ([_]usize{ 0, 5 }) |i| {
++            const t = op.args[i].arg.t;
++            if (t.shape[0] != n or t.offset != first * 5120 * 2) return error.WrongTile;
++        }
++        first += n;
++    }
++    if (first == 0 or first != rows) return error.WrongTile;
++}
++
++test "FITQ row programs keep solo expert reductions and cover every row exactly once" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: @import("config.zig").Config = .{ .format = .fitq2 };
++    for ([_]u32{ 512, 640 }) |width| {
++        var w = try @import("pftbo_moe.zig").testWidths(a, width);
++        w.fitq2_moe.getPtr(0).?.width = width;
++        for (1..65) |m| {
++            const rows: i64 = @intCast(m);
++            var e: E = .{
++                .a = a,
++                .cfg = &cfg,
++                .w = &w,
++                .o = .{ .format = .fitq2, .world = 4, .rows = true, .branches = true },
++                .n = rows,
++                .start = 0,
++            };
++            try @import("block_moe.zig").moe(&e, 0);
++            try std.testing.expectEqual(rows, e.n);
++            try std.testing.expectEqual(8, fd.directLimit(&e));
++            try std.testing.expectEqual(16, @import("dsv41_kernels").ops.attn.decodeSplits(rows));
++            const cs = e.out.items;
++            try checkTiles(cs, rows);
++            cs[cs.len - 1].name = fd.ext ++ ".routed";
++            try std.testing.expectError(error.WrongReduction, checkTiles(cs, rows));
++        }
++    }
++}
++
++test "FITQ guarded routing reads each tile's own positions" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: @import("config.zig").Config = .{ .format = .fitq2, .shared_experts = 0 };
++    var widths: @import("block.zig").Widths = .{};
++    try widths.fitq2_moe.put(a, 15, .{ .width = 512 });
++    var e: E = .{
++        .a = a,
++        .cfg = &cfg,
++        .w = &widths,
++        .o = .{ .format = .fitq2, .world = 4, .rows = true, .non_bos_guard = true },
++        .n = 20,
++        .start = 0,
++    };
++    try @import("block_moe.zig").moe(&e, 15);
++    const cs = try @import("rowmode.zig").transform(a, e.out.items, 20, .{ .slots = 8, .rmax = 24, .pts = 1 });
++    var first: i64 = 0;
++    for (cs) |op| {
++        if (!std.mem.eql(u8, op.name, "tf_dsv41_router_gemv_v2.route_guard")) continue;
++        const pos = op.args[22].arg.t;
++        const base: i64 = @intCast(@import("rowtab.zig").colOffset(.pos, 24));
++        try std.testing.expectEqual(base + first * 8, pos.offset);
++        try std.testing.expectEqual(@min(16, 20 - first), pos.shape[0]);
++        first += pos.shape[0];
++    }
++    try std.testing.expectEqual(20, first);
++}
+diff --git a/zig/src/families/deepseek_v41/fitq2_dense.zig b/zig/src/families/deepseek_v41/fitq2_dense.zig
+index 17297b8e..f77302e1 100644
+--- a/zig/src/families/deepseek_v41/fitq2_dense.zig
++++ b/zig/src/families/deepseek_v41/fitq2_dense.zig
+@@ -14,19 +14,9 @@ pub const ext = "tf_dsv41_fitq2_v1";
+ pub const direct_rows = 6;
+ pub const verify_rows = cuda_fitq2.moe.verify_rows;
+ 
+-pub fn extendedRows(rows: u32) bool {
+-    return rows > direct_rows and rows <= verify_rows;
+-}
+-
+-// A speculative chain and independent requests can share a row bucket but need different reductions.
+-pub fn verifyDirect(mix: []const @import("rowtab.zig").Seg, rows: u32) bool {
+-    if (!extendedRows(rows)) return false;
+-    for (mix) |seg| if (seg.rows > 1) return true;
+-    return false;
+-}
+-
++// The proposal budget is independent of the projection tile. Both paths quantize to block-128 A8.
+ pub fn directLimit(e: *const Emitter) i64 {
+-    return if (e.o.verify_direct) verify_rows else direct_rows;
++    return if (e.o.rows) verify_rows else direct_rows;
+ }
+ 
+ pub const A8 = struct {
+@@ -431,15 +421,3 @@ pub fn matmul(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, role: calls.Ro
+     const y = try e.view(role, dt, &.{ e.n, n }, &.{ stride, 1 }, offset);
+     return fused(e, rd.tagOf(w), &.{.{ .w = w, .x = x, .y = y, .k = @intCast(k), .n = @intCast(n) }});
+ }
+-
+-test "verification and plain decode distinguish equal row buckets" {
+-    const Seg = @import("rowtab.zig").Seg;
+-    var plain: [8]Seg = undefined;
+-    for (&plain, 0..) |*seg, i| seg.* = .{ .slot = @intCast(i), .rows = 1, .start = 0 };
+-    for (1..10) |n| {
+-        const rows: u32 = @intCast(n);
+-        if (n <= plain.len) try std.testing.expect(!verifyDirect(plain[0..n], rows));
+-        const chain = Seg{ .slot = 0, .rows = rows, .start = 0 };
+-        try std.testing.expectEqual(n == 7 or n == 8, verifyDirect(&.{chain}, rows));
+-    }
+-}
+diff --git a/zig/src/families/deepseek_v41/fitq2_moe.zig b/zig/src/families/deepseek_v41/fitq2_moe.zig
+index 7888b992..835b4181 100644
+--- a/zig/src/families/deepseek_v41/fitq2_moe.zig
++++ b/zig/src/families/deepseek_v41/fitq2_moe.zig
+@@ -13,7 +13,6 @@ const Dt = calls.Dt;
+ const E = block.Emitter;
+ const stripes = @import("fitq2_stripes.zig");
+ const Meta = @import("fitq2_weights.zig").MoeMeta;
+-
+ const route_rows: i64 = 2048;
+ 
+ fn rowsOf(e: *E, x: Arg, dt: Dt, a: i64, rows: i64, cols: i64) !Arg {
+@@ -72,8 +71,11 @@ fn emitRouter(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, pick: Ar
+             .{ .i = 0 },                                        .{ .b = false },                       .{ .list = &.{} },
+             .{ .f = rm.route_eps },
+         });
+-        if (comptime std.mem.eql(u8, bias, "bias"))
+-            try @import("cuda_non_bos_guard.zig").route(e, L, if (e.o.image_rows != 0) "w.guard.text_pos" else "w.pos64", c0);
++        if (comptime std.mem.eql(u8, bias, "bias")) {
++            const pos = if (e.o.image_rows != 0) "w.guard.text_pos" else "w.pos64";
++            const first = if (e.o.rows) @divExact(x.t.offset, 2 * D) else 0;
++            try @import("cuda_non_bos_guard.zig").route(e, L, pos, first + c0);
++        }
+     }
+ }
+ 
+@@ -124,7 +126,6 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg)
+     const ex = e.cfg.expertsOf(L);
+     const topk: i64 = ex.topk;
+     const count: i64 = ex.count;
+-
+     const P = n * topk;
+     const pick = try e.buf("L.fq2.pick", .{}, .i32, &.{ n, topk });
+     const wts = try e.buf("L.fq2.wts", .{}, .f32, &.{ n, topk });
+@@ -134,10 +135,7 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg)
+     const supported = !moe_meta.is_bf16 and !e.o.batch_invariant and n > 0 and count <= 512 and
+         D <= 8192 and @mod(D, 128) == 0 and I <= 2048 and @mod(I, 128) == 0 and out.t.dt == .bf16 and
+         moe_meta.gu_kpb == 2 and moe_meta.dn_kpb == 2 and moe_meta.gu_rot_in == 128 and moe_meta.dn_rot_in == 128;
+-    const window = supported and n > 16 and n <= 24 and P <= 144 and !e.o.verify_direct and
+-        count == 384 and topk == 6 and D == 5120 and (I == 512 or I == 640) and
+-        moe_meta.gu_rot_out == 128 and moe_meta.dn_rot_out == 128 and
+-        @backingInt(moe_meta.gu_class) <= 1 and @backingInt(moe_meta.dn_class) <= 1;
++    const window = false;
+     const sh = if (moe_meta.is_bf16) null else try @import("fitq2_decode.zig").shared(e, L, n, I, x, limit, window);
+     const fused = supported and ((n <= 16 and P <= 128) or window) and (sh != null or e.cfg.shared_experts == 0);
+     // Guarded bias and striped replay retain their independent router calls.
+@@ -149,7 +147,6 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg)
+         try e.weight("L{d}.fq2.gu.si", .{L}, .u8, &.{@divExact(D, 8)})
+     else
+         .none;
+-
+     if (fused) {
+         const ws = cuda_fitq2.moe.fusedWorkspaceBytes(@intCast(D), @intCast(I));
+         const cls = @max(@backingInt(moe_meta.gu_class), @backingInt(moe_meta.dn_class));
+@@ -173,7 +170,7 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg)
+             }));
+         }
+         if (sh != null) e.join();
+-        const op = if (e.o.verify_direct) fd.ext ++ ".routed_verify" else fd.ext ++ ".routed";
++        const op = if (e.o.rows and topk == 6 and n <= cuda_fitq2.moe.expert_rows) fd.ext ++ ".routed_verify" else fd.ext ++ ".routed";
+         if (inline_route) return e.ext(op, &(routed ++ [_]Arg{.{ .i = 4 }}));
+         return e.ext(op, &routed);
+     }
+@@ -458,13 +455,13 @@ test "mixed expert widths use the planned layer and reserve the largest decode a
+                 var checked: usize = 0;
+                 for (cs) |call| {
+                     if (std.mem.eql(u8, call.name, fd.ext ++ ".routed")) {
+-                        try t.expect(n <= 24);
++                        try t.expect(n <= 16);
+                         try t.expectEqual(h, call.args[9].arg.i);
+                         try t.expectEqual(cuda_fitq2.moe.fusedWorkspaceBytes(cfg.hidden, h), buffers.extent(call.args[7].arg.t));
+                         checked += 1;
+                     }
+                     if (std.mem.eql(u8, call.name, fd.ext ++ ".moe_dn_scatter")) {
+-                        try t.expect(n > 24);
++                        try t.expect(n > 16);
+                         try t.expectEqual(h, call.args[19].arg.i);
+                         checked += 1;
+                     }
+@@ -485,13 +482,13 @@ test "routed decode prepares on the main stream and reads the shared expert afte
+     const a = arena.allocator();
+     const cfg: @import("config.zig").Config = .{ .format = .fitq2 };
+     const widths = try @import("pftbo_moe.zig").testWidths(a, 640);
+-    for ([_]i64{ 1, 4, 5, 8, 9, 16, 7, 8 }, 0..) |n, i| {
++    for ([_]i64{ 1, 4, 5, 8, 9, 16, 7, 8, 9, 12, 16 }, 0..) |n, i| {
+         const verify = i >= 6;
+         var e: E = .{
+             .a = a,
+             .cfg = &cfg,
+             .w = &widths,
+-            .o = .{ .format = .fitq2, .world = 4, .branches = true, .branch_rows = 16, .verify_direct = verify },
++            .o = .{ .format = .fitq2, .world = 4, .branches = true, .branch_rows = 16, .rows = verify },
+             .n = n,
+             .start = 0,
+         };
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index d0b8171b..5d8240af 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -97,7 +97,7 @@ pub fn bucketEnd(b: u32, size: u64, limit: u64, grow: f64) u64 {
+ }
+ 
+ /// `part`: 0 a whole window; 1 / 2 its head / tail graph (TF_DSV41_ROUND_GRAPH=split, round_graph.zig)
+-pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0, verify_direct: bool = false };
++pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0 };
+ 
+ pub const Cache = gc.Cache(Key);
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_fitq2.zig b/zig/src/families/deepseek_v41/kernels_fitq2.zig
+index 4920f7ef..da0dd7bb 100644
+--- a/zig/src/families/deepseek_v41/kernels_fitq2.zig
++++ b/zig/src/families/deepseek_v41/kernels_fitq2.zig
+@@ -184,7 +184,7 @@ pub const Fitq2 = struct {
+         if (m == 0 or n == 0 or k == 0) return;
+         const elem: u64 = if (out_f32) 4 else 2;
+         const dst = y + col * elem;
+-        if (m <= 8) {
++        if (m <= 64) {
+             if (@max(n, k, x_ld, y_ld) > std.math.maxInt(i32) or x_ld < k or col > y_ld or n > y_ld - col)
+                 return error.InvalidArgument;
+             var args: cuda.launch.Args = .{};
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 58d9d2a7..a2469d17 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -83,7 +83,7 @@ pub fn attnExt(o: ops.Ops, native: ?@import("kernels_native.zig").Ops, func: []c
+             const need = ns * a.R * ops.attn.scratchHeads(a.H);
+             // The draft ring serves both sides. Keep its softmax merge order when folding RoPE.
+             const draft_ring = a.hi != 0 and a.cv != 0 and a.cv == a.sv;
+-            if (!draft_ring and b.qrope != 0 and (a.has_comp != 0 or (width <= 8 and a.sv != 0)) and
++            if (!draft_ring and b.qrope != 0 and (a.has_comp != 0 or (width <= 64 and a.sv != 0)) and
+                 numel(try c.tensor(14)) >= need * 512 and
+                 numel(try c.tensor(15)) >= need and numel(try c.tensor(16)) >= need)
+             {
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index f09599cc..677c4297 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -11,7 +11,7 @@ pub const attn = struct {
+ 
+     // Keep the same softmax merge tree for solo and speculative rows.
+     pub fn decodeSplits(rows: i64) i64 {
+-        return if (rows <= 8) 16 else 4;
++        return if (rows <= 64) 16 else 4;
+     }
+     pub const BMQ = 16;
+     pub const WINDOW = 128;
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+index d09d0aea..9499b8d2 100644
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -115,7 +115,10 @@ pub const Rewriter = struct {
+         }
+         if (c.triton) return w.triton(out);
+         if (eq(c.name, "tf_dsv41_router_gemv_v2.route_guard")) {
+-            args[22].arg = w.col(.pos);
++            const pos = args[22].arg.t;
++            const first = @divExact(pos.offset, 8);
++            if (first < 0 or first + pos.shape[0] > w.R) return error.BadCall;
++            args[22].arg = w.colOf(.pos, .{ .a = first, .n = pos.shape[0] });
+             return out;
+         }
+         if (eq(c.name, "tf_dsv41_kv_glue_v1.norm_store")) {
+diff --git a/zig/tests/cuda/fitq2_dec_imma.zig b/zig/tests/cuda/fitq2_dec_imma.zig
+index cecd460f..1babcd83 100644
+--- a/zig/tests/cuda/fitq2_dec_imma.zig
++++ b/zig/tests/cuda/fitq2_dec_imma.zig
+@@ -288,6 +288,7 @@ fn checkCarry(r: *Rig) !void {
+ 
+ fn contract(r: *Rig, smoke: bool) !void {
+     try checkCarry(r);
++    try orderedRows(r);
+     try checkHeads(r);
+     if (!smoke) try @import("fitq2_attention.zig").run(r);
+     var counts: Counts = .{};
+@@ -472,3 +473,80 @@ fn bench(r: *Rig, mode: Mode) !void {
+     std.debug.print("SUMMARY {d} cells, {d} slower, 8000 warmups per arm, 512 launches per sample\n", .{ count, slower });
+     if (count == 0 or slower != 0) return error.PerformanceGate;
+ }
++
++fn orderedRows(r: *Rig) !void {
++    defer r.reset();
++    const n = 256;
++    const k = 1280;
++    const pitch = n + 8;
++    const code = Code.fq5;
++    const a = r.gpu.gpa;
++    const raw = try a.alloc(u32, (try host.layout(code, n, k)) / 4);
++    defer a.free(raw);
++    for (raw, 0..) |*v, i| v.* = ref.rndWord(79, i);
++    var x: [64 * k]i8 = undefined;
++    for (&x, 0..) |*v, i| v.* = @bitCast(@as(u8, @truncate(ref.rndWord(31, i))));
++    var sc: [64 * k / 128]f32 = undefined;
++    var sums: [64]f32 = @splat(0);
++    for (&sc, 0..) |*v, i| {
++        v.* = @as(f32, @floatFromInt(1 + ref.rndWord(139, i) % 101)) * 0.00017;
++        var sum: i32 = 0;
++        for (x[i * 128 ..][0..128]) |b| sum += b;
++        sums[i / 10] += v.* * @as(f32, @floatFromInt(sum));
++    }
++    const scales: [n]f32 = @splat(0.03125);
++    const y = try r.buffer(64 * pitch * 2);
++    var segs = [_]Seg{try host.segment(.{
++        .code = code,
++        .n = n,
++        .k = k,
++        .w = (try r.copy(raw)).ptr,
++        .unit = 0.125,
++        .srow = (try r.copy(&scales)).ptr,
++        .osign = (try r.copy(raw[0 .. n / 32])).ptr,
++        .rot_out = 128,
++    }, .{
++        .xq = (try r.copy(&x)).ptr,
++        .ldx = k,
++        .xscale = (try r.copy(&sc)).ptr,
++        .ldm = k / 128,
++        .xwsum = (try r.copy(&sums)).ptr,
++    }, .{
++        .y = y.ptr,
++        .ldo = pitch,
++        .acc = (try r.buffer(host.accBytes(n, 16, 4))).ptr,
++        .cnt = (try r.buffer(host.countBytes(n))).ptr,
++    })};
++    _ = host.plan(&segs, r.base.sms, 4);
++    var want: [64 * pitch]u16 = undefined;
++    var got: @TypeOf(want) = undefined;
++    try y.fill8(0xa5, null);
++    for (0..64) |i| {
++        var solo = segs;
++        solo[0].xq += i * k;
++        solo[0].xscale += i * (k / 128) * 4;
++        solo[0].xwsum += i * 4;
++        solo[0].out += i * pitch * 2;
++        try r.base.decode(r.stream, code, &solo, 1);
++    }
++    try r.stream.synchronize();
++    try y.download(0, std.mem.asBytes(&want));
++    var compared: usize = 0;
++    var controls: usize = 0;
++    for (1..65) |rows| {
++        try y.fill8(0xa5, null);
++        try fq.dense.run(r.base, r.stream, code, &segs, 0, @intCast(rows), 0, k / 64, 0, 0);
++        try r.stream.synchronize();
++        try y.download(0, std.mem.asBytes(&got));
++        const end = rows * pitch;
++        if (!std.mem.allEqual(u16, got[end..], 0xa5a5)) return error.Overrun;
++        for (got[0..end]) |v| if (v & 0x7f80 == 0x7f80) return error.NonFinite;
++        if (std.mem.allEqual(u16, got[0..end], 0xa5a5)) return error.EmptyOutput;
++        try check.sameBytes("solo and packed rows", std.mem.sliceAsBytes(want[0..end]), std.mem.sliceAsBytes(got[0..end]));
++        compared += rows * n;
++        got[end - 9] ^= 1;
++        if (std.mem.eql(u16, want[0..end], got[0..end])) return error.MissedControl;
++        controls += 1;
++    }
++    std.debug.print("PASS ordered rows {d} values, {d} controls RED\n", .{ compared, controls });
++}
+diff --git a/zig/tests/cuda/fitq2_moe_decode.cu b/zig/tests/cuda/fitq2_moe_decode.cu
+index 1f9fee8e..5843055b 100644
+--- a/zig/tests/cuda/fitq2_moe_decode.cu
++++ b/zig/tests/cuda/fitq2_moe_decode.cu
+@@ -29,7 +29,7 @@ static void check(CUresult status, int line) {
+ struct Module {
+     CUmodule mod;
+     CUfunction fn[4];
+-    CUfunction down[2]{}, route{}, plain{};
++    CUfunction down[2]{}, route{}, plain{}, ordered{};
+     tf_fitq2::MoeRouter router{};
+     int* first = nullptr;
+     explicit Module(const char* file, char cls, bool grouped = false, bool paired = false) {
+@@ -49,7 +49,8 @@ struct Module {
+     }
+     void run(Args a, CUevent* ev = nullptr, bool verify = false) const {
+         int pairs = a.M * a.topK;
+-        const bool dual = plain && !verify && a.M > 6 && a.x_bf16 && a.topK == 6;
++        const bool wide = verify && a.M > 8;
++        const bool dual = wide || (plain && !verify && a.M > 6 && a.x_bf16 && a.topK == 6);
+         int splits = (a.M <= 6 || (verify && a.M <= 8 && pairs <= 48)) ? 5 : 1;
+         int grid[] = {1 + (a.x_bf16 ? a.M : 0), pairs * (a.H_local / 128) * splits, pairs * (K / 128), a.M * 5};
+         int sm[] = {0, 8448, 4224, 0};
+@@ -75,7 +76,7 @@ struct Module {
+         for (int i = 0; i < stages; ++i) {
+             const int y = (i == 1 || i == 2) ? pairs : 1;
+             auto kernel = i == 2 && six ? down[a.H_local == 640] : fn[i];
+-            if (dual && i == 1) kernel = plain;
++            if (dual && i == 1) kernel = wide ? ordered : plain;
+             const bool inline_route = i == 0 && first;
+             GPU(cuLaunchKernel(inline_route ? route : kernel, grid[i] / y, y, 1, threads[i], 1, 1, sm[i],
+                                nullptr, inline_route ? routed : params, nullptr));
+@@ -341,6 +342,7 @@ int main(int argc, char** argv) {
+     int top = argc > 6 ? atoi(argv[6]) : 6;
+     if (paired && (all || top != 6)) return 1;
+     if (verify && top != 6) return 1;
++    if (verify) GPU(cuModuleGetFunction(&next.ordered, next.mod, "tf_fitq2_moe_verify"));
+     if (top != 6 && top != 8) return 1;
+     if (route && (top != 6 || argc < 6 || (atoi(argv[5]) != 1 && atoi(argv[5]) != 2 && atoi(argv[5]) != 4))) return 1;
+     int compared = 0, invariant = 0, slower = 0, oracle = 0;
+@@ -358,7 +360,6 @@ int main(int argc, char** argv) {
+                 vector<uint16_t> prefix[Ring];
+                 for (int m = 1; m <= 16; ++m) {
+                     const bool timed = m == 1 || m == 2 || m == 4 || m == 8 || (paired && m == 12) || m == 16;
+-                    if (verify && m > 8) continue;
+                     if (!verify && mode != "check" && !timed && !(all && m <= 6)) continue;
+                     if (smoke && m != (paired ? 8 : 1) && m != 16) continue;
+                     d.a.M = m;
+@@ -388,7 +389,7 @@ int main(int argc, char** argv) {
+                         next.run(d.args(r), nullptr, verify);
+                         auto out = d.read();
+                         if (route) d.verifyGate(r);
+-                        if ((mode == "fault" && (!paired || m == 8)) || (mode == "verify-fault" && m == 8)) out.back() ^= 1;
++                        if ((mode == "fault" && (!paired || m == 8)) || (mode == "verify-fault" && m == 16)) out.back() ^= 1;
+                         if (out != ref) {
+                             printf("mismatch r=%d at %td\n", r,
+                                    std::mismatch(out.begin(), out.end(), ref.begin()).first - out.begin());
+diff --git a/zig/tests/cuda/fitq2_small.cu b/zig/tests/cuda/fitq2_small.cu
+index 37df95a8..680dc08e 100644
+--- a/zig/tests/cuda/fitq2_small.cu
++++ b/zig/tests/cuda/fitq2_small.cu
+@@ -26,11 +26,11 @@ DECLARE(shared_mlp_bf16_2);
+ DECLARE(shared_down_1);
+ DECLARE(shared_down_2);
+ 
+-// Keep the fused FP32 order in both oracles, with two chains through eight packed rows and one above.
+-template<class D, int NT>
++// Shared experts keep two FP32 chains at every width. Other wide projections use one.
++template<class D, int NT, bool Shared = false>
+ __global__ void __launch_bounds__(128, 4) reference(const __grid_constant__ SegTab2 table, int n, int m) {
+     if constexpr (NT == 0) dec2_u3_body<D>(table, n, m);
+-    else if constexpr (NT == 1 && !std::is_same_v<D, Plain8>) dec2_2x2_u8_body<D, 1>(table, n, m);
++    else if constexpr ((Shared || NT == 1) && !std::is_same_v<D, Plain8>) dec2_2x2_u8_body<D, NT>(table, n, m);
+     else dec2_wn_body<D, NT>(table, n, m);
+ }
+ 
+@@ -180,6 +180,7 @@ struct Case {
+             else separate<D, 2><<<grid, 128, 8208, stream>>>(tab, n, m, x);
+         } else if (m <= 3) reference<D, 0><<<grid, 128, plain ? 4112 : 3088, stream>>>(tab, n, m);
+         else if (m <= 8) reference<D, 1><<<grid, 128, plain ? 4112 : 8208, stream>>>(tab, n, m);
++        else if (width) reference<D, 2, true><<<grid, 128, 16416, stream>>>(tab, n, m);
+         else reference<D, 2><<<grid, 128, 8208, stream>>>(tab, n, m);
+     }
+ 
+@@ -217,7 +218,7 @@ struct Case {
+                 if (stage != 1) tf_fitq2_shared_down_1<<<40, width == 640 ? 768 : 512, 0, stream>>>(a);
+             } else {
+                 if (stage != 2) tf_fitq2_shared_mlp_bf16_2<<<dim3(grid), 512, 0, stream>>>(a);
+-                if (stage != 1) tf_fitq2_shared_down_2<<<40, width, 0, stream>>>(a);
++                if (stage != 1) tf_fitq2_shared_down_2<<<80, width == 640 ? 768 : 512, 0, stream>>>(a);
+             }
+         }
+     }
+@@ -234,7 +235,8 @@ void verify(Case& c, bool quick) {
+     int controls = 0;
+     std::vector<uint16_t> solo[3];
+     const Params orig = c.a;
+-    for (int row = 0; row < 6; ++row) {
++    const int solo_rows = c.width ? 16 : 6;
++    for (int row = 0; row < solo_rows; ++row) {
+         c.a = orig;
+         c.a.rows = 1;
+         c.a.input += row * c.a.pitch;
+@@ -280,7 +282,7 @@ void verify(Case& c, bool quick) {
+                 auto y = readback(c.a.p[i].matrix, m);
+                 auto v = readback(c.ref[i], m);
+                 const bool oracle = y != v;
+-                if (oracle || (m <= 6 && !std::equal(y.begin(), y.end(), solo[i].begin()))) {
++                if (oracle || (m <= solo_rows && !std::equal(y.begin(), y.end(), solo[i].begin()))) {
+                     const auto& expected = oracle ? v : solo[i];
+                     const auto idx = std::mismatch(y.begin(), y.end(), expected.begin()).first - y.begin();
+                     fprintf(stderr, "FAIL %s H=%d M=%d p=%d offset=%td want=%x got=%x\n",

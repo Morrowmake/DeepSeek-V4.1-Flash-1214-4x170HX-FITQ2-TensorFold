@@ -1,0 +1,1728 @@
+From 590867717068a55ee5f25bb91f3f8ef5e5c63c35 Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Wed, 30 Dec 2026 02:18:13 +1100
+Subject: [PATCH 1/4] Read FITQ 2.0 manifests and validate decoded rows
+
+Check tensor metadata and packing before use. Compare row decoding with the host oracle.
+
+diff --git a/zig/build/fitq.zig b/zig/build/fitq.zig
+index c1f7d3a57a4b626c6727153a91bb932840b46470..21bf6c1c3d48a934a4eedb673b7cc1189c87a2ed 100644
+--- a/zig/build/fitq.zig
++++ b/zig/build/fitq.zig
+@@ -22,6 +22,12 @@ pub fn steps(b: *std.Build, all: *std.Build.Step) void {
+         run2.setCwd(b.path("."));
+         step.dependOn(&run2.step);
+         step2.dependOn(&run2.step);
++
++        const mod2r = b.createModule(.{ .root_source_file = b.path("zig/src/core/fitq2_rows_test.zig"), .target = b.graph.host, .optimize = mode, .link_libc = true });
++        const run2r = b.addRunArtifact(b.addTest(.{ .root_module = mod2r }));
++        run2r.setCwd(b.path("."));
++        step.dependOn(&run2r.step);
++        step2.dependOn(&run2r.step);
+     }
+     const options = b.addOptions();
+     options.addOption([]const u8, "golden", golden orelse fixture_dir ++ "/EXPECTED.json");
+diff --git a/zig/src/core/fitq2.zig b/zig/src/core/fitq2.zig
+index 96005e3f4a8b5a870c9886e884c4c0fa23f06e57..1c51cb0c972b152e7081b4f3c6371016a0539b37 100644
+--- a/zig/src/core/fitq2.zig
++++ b/zig/src/core/fitq2.zig
+@@ -8,6 +8,7 @@ const st = @import("safetensors.zig");
+ const json = @import("fitq_json.zig");
+ const check = @import("fitq_check.zig");
+ const payload = @import("fitq_payload.zig");
++const rec = @import("fitq2_records.zig");
+ 
+ pub const codes = @import("fitq2_codes.zig");
+ pub const Code = codes.Code;
+@@ -15,6 +16,7 @@ pub const Fam = codes.Fam;
+ 
+ pub const manifest_filename = "fitq_manifest.json";
+ pub const expected_tile_order = "input_major";
++pub const default_a8_block_size: usize = 128;
+ pub const max_manifest_bytes: usize = 128 << 20;
+ const config_max_bytes: usize = 64 << 20;
+ 
+@@ -30,6 +32,7 @@ pub const Head = struct {
+     tensors: json.Node,
+     snapshot: ?[]const u8,
+     partial: ?check.Partial,
++    a8_block_size: ?usize,
+     shards: []const ShardMeta,
+     records: []const check.Record,
+     skipped: []const check.Skipped,
+@@ -37,7 +40,7 @@ pub const Head = struct {
+     total_shard_bytes: u64,
+ 
+     pub fn index(h: Head) check.Index {
+-        return .{ .records = h.records, .skipped = h.skipped, .version = 2 };
++        return .{ .records = h.records, .skipped = h.skipped, .version = 2, .a8_block_size = h.a8_block_size };
+     }
+ };
+ 
+@@ -78,7 +81,7 @@ pub const Container = struct {
+     }
+ };
+ 
+-fn refuse(why: ?*check.Why, err: Refusal, comptime fmt: []const u8, args: anytype) Refusal {
++pub fn refuse(why: ?*check.Why, err: Refusal, comptime fmt: []const u8, args: anytype) Refusal {
+     if (why) |w| w.len = if (std.fmt.bufPrint(&w.buf, fmt, args)) |t| t.len else |_| w.buf.len else std.log.err("FITQ 2.0 refused: " ++ fmt, args);
+     return err;
+ }
+@@ -92,34 +95,6 @@ pub fn isDir(io: Io, dir: []const u8) !bool {
+     return if (mst.kind == .file) true else error.NotRegularFile;
+ }
+ 
+-fn lowerHex64(s: []const u8) bool {
+-    if (s.len != 64) return false;
+-    for (s) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+-    return true;
+-}
+-
+-fn isSafeShardFile(name: []const u8) bool {
+-    if (name.len == 0 or name[0] == '.' or !std.mem.endsWith(u8, name, ".safetensors") or std.mem.indexOf(u8, name, "..") != null) return false;
+-    for (name) |c| if (c == '/' or c == '\\' or c < 0x20 or c == 0x7F) return false;
+-    return true;
+-}
+-
+-fn nodeReal(n: json.Node) ?f64 {
+-    return switch (n.v) {
+-        .real => |r| r,
+-        .int => |s| std.fmt.parseFloat(f64, s) catch null,
+-        else => null,
+-    };
+-}
+-
+-fn reqField(node: json.Node, key: []const u8, name: []const u8, why: ?*check.Why) Refusal!json.Node {
+-    return node.get(key) orelse refuse(why, error.BadRecordKeys, "tensors['{s}']: key {s} missing", .{ name, key });
+-}
+-
+-fn reqStr(node: json.Node, key: []const u8, name: []const u8, why: ?*check.Why) Refusal![]const u8 {
+-    return (try reqField(node, key, name, why)).string() orelse refuse(why, error.BadFieldType, "tensors['{s}'].{s}: not string", .{ name, key });
+-}
+-
+ /// Validates `config.json`'s `quantization_config` object for FITQ 2.0 (`quant_method` and `manifest`).
+ pub fn checkConfigObject(obj: std.json.ObjectMap, why: ?*check.Why) Refusal!void {
+     const qc_val = obj.get("quantization_config") orelse (if (obj.get("text_config")) |tc| if (tc == .object) tc.object.get("quantization_config") else null else null) orelse return refuse(why, error.BadQuantConfig, "config.json: missing quantization_config", .{});
+@@ -197,7 +172,7 @@ pub fn weightsSha256(text: []const u8, tensor_sha256: json.Node, tensors: json.N
+             if (!first) h.update(",");
+             first = false;
+             if (std.mem.eql(u8, rm.key, "unit") and (rm.node.v == .real or rm.node.v == .int)) {
+-                const fv = nodeReal(rm.node) orelse return error.BadUnit;
++                const fv = rec.nodeReal(rm.node) orelse return error.BadUnit;
+                 if (!std.math.isFinite(fv)) return error.BadUnit;
+                 var ubuf: [17]u8 = undefined;
+                 h.update(std.fmt.bufPrint(&ubuf, "\"unit\":\"{x:0>8}\"", .{@as(u32, @bitCast(@as(f32, @floatCast(fv))))}) catch unreachable);
+@@ -209,211 +184,6 @@ pub fn weightsSha256(text: []const u8, tensor_sha256: json.Node, tensors: json.N
+     return h.finalResult();
+ }
+ 
+-const PartBinding = struct { logical: []const u8, st_name: []const u8 };
+-const Entry2 = struct { name: []const u8, shard: ?usize, parts: []const PartBinding, part_slices: [][]const u8, digest: [32]u8, record: ?*check.Record };
+-const ParsedManifest = struct { head: Head, entries: []Entry2 };
+-
+-fn parseShards(a: Allocator, meta: json.Node, why: ?*check.Why) !struct { list: []ShardMeta, total: u64 } {
+-    const sn = meta.get("shards") orelse return refuse(why, error.BadShards, "meta.shards: missing", .{});
+-    if (sn.v != .array or sn.v.array.len == 0) return refuse(why, error.BadShards, "meta.shards: empty or not array", .{});
+-    const list = try a.alloc(ShardMeta, sn.v.array.len);
+-    var total: u64 = 0;
+-    for (sn.v.array, list, 0..) |item, *dst, idx| {
+-        if (item.object() == null) return refuse(why, error.BadShards, "meta.shards[{d}]: not object", .{idx});
+-        const file = (item.get("file") orelse return refuse(why, error.BadShards, "meta.shards[{d}].file: missing", .{idx})).string() orelse "";
+-        if (!isSafeShardFile(file)) return refuse(why, error.BadShards, "meta.shards[{d}].file: unsafe '{s}'", .{ idx, file });
+-        for (list[0..idx]) |prev| if (std.mem.eql(u8, prev.file, file)) return refuse(why, error.BadShards, "meta.shards[{d}]: duplicate '{s}'", .{ idx, file });
+-        const bytes = (item.get("bytes") orelse return refuse(why, error.BadShards, "meta.shards[{d}].bytes: missing", .{idx})).uint() orelse 0;
+-        const doff = (item.get("data_offset") orelse return refuse(why, error.BadShards, "meta.shards[{d}].data_offset: missing", .{idx})).uint() orelse 0;
+-        const hex = (item.get("sha256") orelse return refuse(why, error.BadShards, "meta.shards[{d}].sha256: missing", .{idx})).string() orelse "";
+-        const grp = (item.get("group") orelse return refuse(why, error.BadShards, "meta.shards[{d}].group: missing", .{idx})).string() orelse "";
+-        if (bytes < 8 or doff < 8 or doff > bytes or !lowerHex64(hex) or grp.len == 0)
+-            return refuse(why, error.BadShards, "meta.shards[{d}]: invalid shard metadata", .{idx});
+-        total = std.math.add(u64, total, bytes) catch return refuse(why, error.BadShards, "meta.shards: bytes overflow", .{});
+-        dst.* = .{ .file = file, .bytes = bytes, .data_offset = doff, .sha256 = payload.digestOf(hex), .group = grp };
+-    }
+-    return .{ .list = list, .total = total };
+-}
+-
+-fn allowedKeyV2(k: check.Kind, key: []const u8) bool {
+-    for ([_][]const u8{ "kind", "layer", "parts", "role", "shape", "shard" }) |c| if (std.mem.eql(u8, c, key)) return true;
+-    const extra: []const []const u8 = switch (k) {
+-        .@"packed" => &.{ "L", "V", "centre", "code", "effort", "kS", "rot_in", "rot_out", "sign_in", "tile_order", "unit" },
+-        .plain8 => &.{ "effort", "rot_in", "rot_out", "sign_in" },
+-        .exact => &.{"dtype"},
+-        .signs => &.{ "block", "n" },
+-        else => &.{},
+-    };
+-    for (extra) |c| if (std.mem.eql(u8, c, key)) return true;
+-    return false;
+-}
+-
+-fn parseShardIdx(node: json.Node, name: []const u8, n_shards: usize, why: ?*check.Why) Refusal!?usize {
+-    const sn = node.get("shard") orelse return null;
+-    const u = sn.uint() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].shard: not uint", .{name});
+-    if (u >= n_shards) return refuse(why, error.BadShards, "tensors['{s}'].shard: {d} >= {d}", .{ name, u, n_shards });
+-    return @intCast(u);
+-}
+-
+-fn parsePartsMap(a: Allocator, name: []const u8, node: json.Node, why: ?*check.Why) ![]PartBinding {
+-    const pm = (try reqField(node, "parts", name, why)).object() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].parts: not object", .{name});
+-    if (pm.len == 0) return refuse(why, error.BadParts, "tensors['{s}'].parts: empty", .{name});
+-    const out = try a.alloc(PartBinding, pm.len);
+-    for (pm, out) |m, *b| {
+-        const s = m.node.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].parts['{s}']: not string", .{ name, m.key });
+-        if (s.len == 0) return refuse(why, error.BadParts, "tensors['{s}'].parts['{s}']: empty", .{ name, m.key });
+-        b.* = .{ .logical = m.key, .st_name = s };
+-    }
+-    return out;
+-}
+-
+-fn parsePackedCodeV2(r: *check.Record, node: json.Node, why: ?*check.Why) Refusal!void {
+-    const name = r.name;
+-    const ct = try reqStr(node, "code", name, why);
+-    if (codes.isV1ForbiddenName(ct)) return refuse(why, error.BadCode, "tensors['{s}'].code: FITQ 1.0 code '{s}' illegal in 2.0", .{ name, ct });
+-    const c = Code.parse(ct) orelse return refuse(why, error.UnknownCode, "tensors['{s}'].code: unknown '{s}'", .{ name, ct });
+-    const s = c.spec();
+-    r.code2 = c;
+-    r.s_row_f32 = true;
+-    r.input_major = true;
+-    if (node.get("effort")) |ef| r.effort = ef.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].effort: not string", .{name});
+-    if (node.get("tile_order")) |to| if (!std.mem.eql(u8, to.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].tile_order: not string", .{name}), expected_tile_order))
+-        return refuse(why, error.BadTileOrder, "tensors['{s}'].tile_order: not '{s}'", .{ name, expected_tile_order });
+-    for ([_]struct { []const u8, u64 }{ .{ "L", s.L }, .{ "V", s.V }, .{ "kS", s.kS } }) |kv| if (node.get(kv[0])) |kn| {
+-        if ((kn.uint() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].{s}: not uint", .{ name, kv[0] })) != kv[1])
+-            return refuse(why, error.BadCodeConstant, "tensors['{s}'].{s}: mismatch", .{ name, kv[0] });
+-    };
+-    if (node.get("centre")) |cn| if ((nodeReal(cn) orelse return refuse(why, error.BadFieldType, "tensors['{s}'].centre: not numeric", .{name})) != s.centre())
+-        return refuse(why, error.BadCodeConstant, "tensors['{s}'].centre: mismatch", .{name});
+-    const uv = nodeReal(try reqField(node, "unit", name, why)) orelse return refuse(why, error.BadFieldType, "tensors['{s}'].unit: not numeric", .{name});
+-    const u32v: f32 = if (std.math.isFinite(uv) and uv > 0) @floatCast(uv) else return refuse(why, error.BadUnit, "tensors['{s}'].unit: not finite positive", .{name});
+-    if (@as(f64, u32v) != uv or !codes.isNormalPositiveF32(@bitCast(u32v)))
+-        return refuse(why, error.BadUnit, "tensors['{s}'].unit: not exact normal positive FP32", .{name});
+-    r.unit = uv;
+-}
+-
+-fn parseRecordV2(a: Allocator, name: []const u8, node: json.Node, tensors: json.Node, n_shards: usize, why: ?*check.Why) !struct { rec: check.Record, shard: ?usize, parts: []PartBinding } {
+-    const members = node.object() orelse return refuse(why, error.BadFieldType, "tensors['{s}']: not object", .{name});
+-    const kt = try reqStr(node, "kind", name, why);
+-    const kind = check.Kind.parse(kt) orelse return refuse(why, error.UnknownKind, "tensors['{s}'].kind: unknown '{s}'", .{ name, kt });
+-    if (kind == .int8row or kind == .packedrow) return refuse(why, error.UnknownKind, "tensors['{s}'].kind: '{s}' not in FITQ 2.0", .{ name, kt });
+-    for (members) |m| if (!allowedKeyV2(kind, m.key)) return refuse(why, error.UnknownRecordKey, "tensors['{s}']: unknown key '{s}'", .{ name, m.key });
+-    var r: check.Record = .{ .name = name, .kind = kind, .layer = (try reqField(node, "layer", name, why)).int() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].layer: not int", .{name}), .role = try reqStr(node, "role", name, why), .rank = 0, .shape = @splat(1) };
+-    try check.parseShape(&r, node, why);
+-    const shard_idx = try parseShardIdx(node, name, n_shards, why);
+-    const bindings = try parsePartsMap(a, name, node, why);
+-    switch (kind) {
+-        .@"packed" => {
+-            try check.checkMatrix(&r, node, tensors, why);
+-            try parsePackedCodeV2(&r, node, why);
+-        },
+-        .plain8 => {
+-            try check.checkMatrix(&r, node, tensors, why);
+-            r.s_row_f32 = true;
+-            if (node.get("effort")) |ef| r.effort = ef.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].effort: not string", .{name});
+-        },
+-        .exact => try check.checkExact(&r, node, why),
+-        .signs => try check.checkSigns(&r, node, why),
+-        else => unreachable,
+-    }
+-    var pbuf: [3]check.PartRef = undefined;
+-    const want = check.expectedParts(&r, &pbuf) orelse return refuse(why, error.BadShape, "tensors['{s}'].shape: overflow", .{name});
+-    for (want) |w| for (bindings) |b| if (std.mem.eql(u8, b.logical, w.name)) break else {} else return refuse(why, error.BadParts, "tensors['{s}'].parts: missing '{s}'", .{ name, w.name });
+-    if (bindings.len != want.len) for (bindings) |b| for (want) |w| if (std.mem.eql(u8, w.name, b.logical)) break else {} else return refuse(why, error.UnknownPart, "tensors['{s}'].parts: unexpected '{s}'", .{ name, b.logical });
+-    return .{ .rec = r, .shard = shard_idx, .parts = bindings };
+-}
+-
+-fn parseManifest(a: Allocator, text: []const u8, every: bool, why: ?*check.Why) !ParsedManifest {
+-    var fail: json.Fail = .{};
+-    const root = json.parse(a, text, &fail) catch |err| switch (err) {
+-        error.OutOfMemory => return error.OutOfMemory,
+-        else => |e| return refuse(why, e, "manifest: {s} at byte {d}", .{ fail.what, fail.at }),
+-    };
+-    const top = root.object() orelse return refuse(why, error.BadTopLevel, "manifest: not JSON object", .{});
+-    const keys = [_][]const u8{ "format", "meta", "tensors", "tile_order", "version" };
+-    if (top.len != keys.len) return refuse(why, error.BadTopLevel, "manifest: wrong top-level keys", .{});
+-    for (top, keys) |m, k| if (!std.mem.eql(u8, m.key, k)) return refuse(why, error.BadTopLevel, "manifest: wrong top-level keys", .{});
+-    if (!std.mem.eql(u8, root.get("format").?.string() orelse "", "FITQ")) return refuse(why, error.BadFormatName, "manifest.format != 'FITQ'", .{});
+-    if (root.get("version").?.uint() != 2) return refuse(why, error.BadVersion, "manifest.version != 2", .{});
+-    if (!std.mem.eql(u8, root.get("tile_order").?.string() orelse "", expected_tile_order))
+-        return refuse(why, error.BadTileOrder, "manifest.tile_order != '{s}'", .{expected_tile_order});
+-    const meta = root.get("meta").?;
+-    if (meta.object() == null) return refuse(why, error.BadFieldType, "manifest.meta: not object", .{});
+-    const snap = if (meta.get("snapshot")) |sn| switch (sn.v) {
+-        .null => null,
+-        .string => |s| s,
+-        else => return refuse(why, error.BadFieldType, "meta.snapshot: not string or null", .{}),
+-    } else null;
+-    try check.checkNames(meta, why);
+-    if (meta.get("required_features")) |rf| if (rf.v != .null) {
+-        if (rf.v != .array) return refuse(why, error.BadFieldType, "meta.required_features: not array", .{});
+-        for (rf.v.array) |item| {
+-            const feat = item.string() orelse return refuse(why, error.BadFieldType, "meta.required_features: non-string", .{});
+-            if (feat.len == 0) return refuse(why, error.BadFieldType, "meta.required_features: empty", .{});
+-            return refuse(why, error.UnsupportedFeature, "meta.required_features: unsupported '{s}'", .{feat});
+-        }
+-    };
+-    const partial = try check.parsePartial(a, meta, why);
+-    const shards = try parseShards(a, meta, why);
+-    const tensors = root.get("tensors").?;
+-    const tmembers = tensors.object() orelse return refuse(why, error.BadFieldType, "tensors: not object", .{});
+-    if (tmembers.len == 0) return refuse(why, error.EmptyTensors, "tensors: empty", .{});
+-    const ts = meta.get("tensor_sha256") orelse return refuse(why, error.MissingIntegrity, "meta.tensor_sha256: missing", .{});
+-    const sig = meta.get("signature") orelse return refuse(why, error.MissingIntegrity, "meta.signature: missing", .{});
+-    const ws = meta.get("weights_sha256") orelse return refuse(why, error.MissingIntegrity, "meta.weights_sha256: missing", .{});
+-    const tsm = ts.object() orelse return refuse(why, error.BadTensorHashes, "meta.tensor_sha256: not object", .{});
+-    if (tsm.len != tmembers.len) return refuse(why, error.BadTensorHashes, "meta.tensor_sha256: count mismatch", .{});
+-    const sig_hex = sig.string() orelse "";
+-    if (!lowerHex64(sig_hex) or sig.end - sig.begin != 66 or !std.mem.eql(u8, &payload.signatureStored(text, sig), &payload.digestOf(sig_hex)))
+-        return refuse(why, error.SignatureMismatch, "meta.signature: mismatch", .{});
+-
+-    const entries = try a.alloc(Entry2, tmembers.len);
+-    var known: std.ArrayList(check.Record) = try .initCapacity(a, tmembers.len);
+-    var skips: std.ArrayList(check.Skipped) = .empty;
+-    for (tmembers, tsm, entries) |tm, hm, *ent| {
+-        if (!std.mem.eql(u8, tm.key, hm.key)) return refuse(why, error.BadTensorHashes, "meta.tensor_sha256: keys != tensors", .{});
+-        const hhex = hm.node.string() orelse "";
+-        if (!lowerHex64(hhex)) return refuse(why, error.BadTensorHashes, "meta.tensor_sha256['{s}']: bad hex", .{hm.key});
+-        var local: check.Why = .{};
+-        if (parseRecordV2(a, tm.key, tm.node, tensors, shards.list.len, &local)) |res| {
+-            known.appendAssumeCapacity(res.rec);
+-            ent.* = .{ .name = tm.key, .shard = res.shard, .parts = res.parts, .part_slices = try a.alloc([]const u8, res.parts.len), .digest = payload.digestOf(hhex), .record = &known.items[known.items.len - 1] };
+-        } else |err| switch (err) {
+-            error.OutOfMemory => return error.OutOfMemory,
+-            else => |re| {
+-                if (!check.skippable(re)) return refuse(why, re, "{s}", .{local.text()});
+-                if (every) return refuse(why, re, "{s} (needed: every record)", .{local.text()});
+-                const sh_i = try parseShardIdx(tm.node, tm.key, shards.list.len, why);
+-                const bindings = try parsePartsMap(a, tm.key, tm.node, why);
+-                const role = try reqStr(tm.node, "role", tm.key, why);
+-                if ((try reqField(tm.node, "layer", tm.key, why)).int() == null or (try reqField(tm.node, "shape", tm.key, why)).v != .array)
+-                    return refuse(why, error.BadFieldType, "tensors['{s}']: bad layer/shape", .{tm.key});
+-                try skips.append(a, .{ .name = tm.key, .err = @errorCast(re), .why = try a.dupe(u8, local.text()), .role = role, .refs = &.{} });
+-                ent.* = .{ .name = tm.key, .shard = sh_i, .parts = bindings, .part_slices = try a.alloc([]const u8, bindings.len), .digest = payload.digestOf(hhex), .record = null };
+-            },
+-        }
+-    }
+-    const computed_w = weightsSha256(text, ts, tensors) catch |err| return refuse(why, err, "meta.weights_sha256: invalid", .{});
+-    const w_hex = ws.string() orelse "";
+-    if (!lowerHex64(w_hex) or !std.mem.eql(u8, &computed_w, &payload.digestOf(w_hex)))
+-        return refuse(why, error.WeightsMismatch, "meta.weights_sha256: mismatch", .{});
+-    return .{ .head = .{ .text = text, .root = root, .meta = meta, .tensors = tensors, .snapshot = snap, .partial = partial, .shards = shards.list, .records = known.items, .skipped = skips.items, .weights_sha256 = computed_w, .total_shard_bytes = shards.total }, .entries = entries };
+-}
+-
+-fn checkPartEntry(r: *const check.Record, logical: []const u8, e: st.Entry, why: ?*check.Why) Refusal!void {
+-    const n = r.shape[0];
+-    const k = r.shape[1];
+-    const sw = (std.math.add(u64, n, 31) catch return error.BadShape) / 32;
+-    const ok: bool = switch (r.kind) {
+-        .@"packed" => if (std.mem.eql(u8, logical, "streams")) e.dtype == .u32 and e.rank == 3 and e.shape[0] == k / 16 and e.shape[1] == n / 16 and e.shape[2] == r.code2.?.spec().W else if (std.mem.eql(u8, logical, "s_row")) e.dtype == .f32 and e.rank == 1 and e.shape[0] == n else std.mem.eql(u8, logical, "out_signs") and e.dtype == .u32 and e.rank == 1 and e.shape[0] == sw,
+-        .plain8 => if (std.mem.eql(u8, logical, "u8")) e.dtype == .u8 and e.rank == 2 and e.shape[0] == n and e.shape[1] == k else if (std.mem.eql(u8, logical, "s_row")) e.dtype == .f32 and e.rank == 1 and e.shape[0] == n else std.mem.eql(u8, logical, "out_signs") and e.dtype == .u32 and e.rank == 1 and e.shape[0] == sw,
+-        .signs => std.mem.eql(u8, logical, "bits") and e.dtype == .u32 and e.rank == 1 and e.shape[0] == sw,
+-        .exact => std.mem.eql(u8, logical, "data") and e.dtype == r.dtype.? and e.rank == r.rank and std.mem.eql(usize, e.shape[0..e.rank], r.shape[0..r.rank]),
+-        else => false,
+-    };
+-    if (!ok) return refuse(why, error.BadPartSize, "tensors['{s}'].parts['{s}']: safetensors dtype/shape mismatch", .{ r.name, logical });
+-}
+-
+ const PartLoc = struct { si: usize, entry: st.Entry };
+ 
+ fn findPartInHeaders(headers: []const st.Header, shard_hint: ?usize, st_name: []const u8, rec_name: []const u8, why: ?*check.Why) Refusal!PartLoc {
+@@ -453,7 +223,7 @@ pub fn readHeader(gpa: Allocator, io: Io, dir: []const u8, why: ?*check.Why) !He
+     const a = arena.allocator();
+     const raw = try readManifestFile(gpa, io, dir, why);
+     defer gpa.free(raw);
+-    const pm = try parseManifest(a, try a.dupe(u8, raw), false, why);
++    const pm = try rec.parseManifest(a, try a.dupe(u8, raw), false, why);
+     const metas = try gpa.alloc(st.Metadata, pm.head.shards.len);
+     defer gpa.free(metas);
+     var opened: usize = 0;
+@@ -471,7 +241,7 @@ pub fn readHeader(gpa: Allocator, io: Io, dir: []const u8, why: ?*check.Why) !He
+     }
+     for (pm.entries) |ent| for (ent.parts) |pb| {
+         const loc = try findPartInHeaders(hdrs, ent.shard, pb.st_name, ent.name, why);
+-        if (ent.record) |r| try checkPartEntry(r, pb.logical, loc.entry, why);
++        if (ent.record) |r| try rec.checkPartEntry(r, pb.logical, loc.entry, why);
+     };
+     return .{ .arena = arena, .head = pm.head };
+ }
+@@ -481,29 +251,8 @@ fn hashBytes(h: *Sha256, bytes: []const u8) void {
+     while (i < bytes.len) : (i += 1 << 24) h.update(bytes[i..@min(bytes.len, i + (1 << 24))]);
+ }
+ 
+-fn checkEntryValues(ent: *const Entry2, why: *check.Why) ?Refusal {
+-    var h = Sha256.init(.{});
+-    for (ent.part_slices) |s| hashBytes(&h, s);
+-    if (!std.mem.eql(u8, &h.finalResult(), &ent.digest))
+-        return refuse(why, error.TensorHashMismatch, "meta.tensor_sha256['{s}']: part hash mismatch", .{ent.name});
+-    const r = ent.record orelse return null;
+-    if (r.kind == .@"packed" or r.kind == .plain8) {
+-        var i: usize = 0;
+-        while (i < r.parts.s_row.len) : (i += 4) if (!codes.isNormalPositiveF32(std.mem.readInt(u32, r.parts.s_row[i..][0..4], .little)))
+-            return refuse(why, error.BadRowScale, "tensors['{s}'].parts['s_row']: row {d} not normal positive FP32", .{ r.name, i / 4 });
+-    }
+-    for ([_][]const u8{ "out_signs", "bits" }) |pn| {
+-        const s = if (std.mem.eql(u8, pn, "out_signs")) r.parts.out_signs else r.parts.bits;
+-        if (s.len > 0 and r.shape[0] % 32 != 0 and std.mem.readInt(u32, s[s.len - 4 ..][0..4], .little) >> @intCast(r.shape[0] % 32) != 0)
+-            return refuse(why, error.BadSignBits, "tensors['{s}'].parts['{s}']: non-zero unused sign bits", .{ r.name, pn });
+-    }
+-    if (r.kind == .exact and r.dtype.? == .bool) for (r.parts.data, 0..) |b, i| if (b > 1)
+-        return refuse(why, error.BadBool, "tensors['{s}'].parts['data']: BOOL byte {d} is {d}", .{ r.name, i, b });
+-    return null;
+-}
+-
+ const VerifyJob = struct {
+-    entries: []const Entry2,
++    entries: []const rec.Entry2,
+     next: std.atomic.Value(usize) = .init(0),
+     results: []?Refusal,
+     whys: []check.Why,
+@@ -511,12 +260,12 @@ const VerifyJob = struct {
+         while (true) {
+             const idx = job.next.fetchAdd(1, .monotonic);
+             if (idx >= job.entries.len) return;
+-            job.results[idx] = checkEntryValues(&job.entries[idx], &job.whys[idx]);
++            job.results[idx] = rec.checkEntryValues(&job.entries[idx], &job.whys[idx]);
+         }
+     }
+ };
+ 
+-fn verifyShardsAndEntries(gpa: Allocator, files: []const st.File, shards: []const ShardMeta, entries: []const Entry2, threads: usize, why: ?*check.Why) !void {
++fn verifyShardsAndEntries(gpa: Allocator, files: []const st.File, shards: []const ShardMeta, entries: []const rec.Entry2, threads: usize, why: ?*check.Why) !void {
+     for (files, shards, 0..) |*f, sh, si| {
+         var h = Sha256.init(.{});
+         hashBytes(&h, f.map.memory);
+@@ -544,7 +293,7 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
+     if (options.check_config) try checkConfig(gpa, io, dir, why);
+     var probe_arena: std.heap.ArenaAllocator = .init(gpa);
+     defer probe_arena.deinit();
+-    const probe = try parseManifest(probe_arena.allocator(), raw, options.every, why);
++    const probe = try rec.parseManifest(probe_arena.allocator(), raw, options.every, why);
+     const files = try gpa.alloc(st.File, probe.head.shards.len);
+     errdefer gpa.free(files);
+     var opened: usize = 0;
+@@ -558,7 +307,7 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
+             return refuse(why, error.BadShards, "meta.shards[{d}] '{s}': bytes/data_offset mismatch", .{ si, sh.file });
+     }
+     const ck_a = files[0].arena.allocator();
+-    const pm = try parseManifest(ck_a, try ck_a.dupe(u8, raw), options.every, why);
++    const pm = try rec.parseManifest(ck_a, try ck_a.dupe(u8, raw), options.every, why);
+     const hdrs = try gpa.alloc(st.Header, files.len);
+     defer gpa.free(hdrs);
+     for (files, hdrs) |f, *h| h.* = f.names;
+@@ -566,7 +315,7 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
+         const refs = try ck_a.alloc(check.PartRef, ent.parts.len);
+         for (ent.parts, refs, 0..) |pb, *ref, pi| {
+             const loc = try findPartInHeaders(hdrs, ent.shard, pb.st_name, ent.name, why);
+-            if (ent.record) |r| try checkPartEntry(r, pb.logical, loc.entry, why);
++            if (ent.record) |r| try rec.checkPartEntry(r, pb.logical, loc.entry, why);
+             const f = &files[loc.si];
+             const bytes = f.map.memory[f.data + loc.entry.begin .. f.data + loc.entry.end];
+             ent.part_slices[pi] = bytes;
+diff --git a/zig/src/core/fitq2_codes.zig b/zig/src/core/fitq2_codes.zig
+index b2b53df74e5c57fc025de7259f979bcc89c76e1e..b0ac50f22c98882e09ece36f8fdc1cc7e17d9c35 100644
+--- a/zig/src/core/fitq2_codes.zig
++++ b/zig/src/core/fitq2_codes.zig
+@@ -1,4 +1,4 @@
+-//! FITQ 2.0 code table, tile decoder, input-major matrix decode, and FP64 Hadamard unrotation.
++//! FITQ 2.0 code table, tile/ring/packedrow decoders, A8 block quantizer, and FP64 Hadamard unrotation.
+ 
+ const std = @import("std");
+ 
+@@ -131,10 +131,28 @@ pub fn isNormalPositiveF32(bits: u32) bool {
+     return bits >= 0x0080_0000 and bits < 0x7F80_0000;
+ }
+ 
++/// Converts IEEE-754 little-endian FP16 bit pattern to FP32.
++pub fn f16ToF32(bits: u16) f32 {
++    return @floatCast(@as(f16, @bitCast(bits)));
++}
++
++/// Rounds FP32 to BF16 using IEEE round-to-nearest-even (NaN quieted).
++pub fn f32ToBf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return @truncate((u >> 16) | 0x0040);
++    return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
++}
++
+ inline fn wordAt(bytes: []const u8, i: usize) u32 {
+     return std.mem.readInt(u32, bytes[4 * i ..][0..4], .little);
+ }
+ 
++inline fn bitsAt(bytes: []const u8, nw: usize, x: usize, n: usize) u32 {
++    const j = x / 32;
++    const comb = (@as(u64, wordAt(bytes, j)) << 32) | (if (j + 1 < nw) wordAt(bytes, j + 1) else 0);
++    return @intCast((comb >> @intCast(64 - x % 32 - n)) & ((@as(u64, 1) << @intCast(n)) - 1));
++}
++
+ inline fn nib(u: u32) u32 {
+     return (u & 0x0F0F0F0F) +% ((u >> 4) & 0x0F0F0F0F);
+ }
+@@ -166,62 +184,172 @@ inline fn fineWord(wf: []const u8, t: usize, comptime f_bits: u8) u32 {
+     };
+ }
+ 
++/// Coarse and planar-fine u32 word counts for one FITQ 2.0 ring of `n_steps` steps.
++pub const RingWords = struct {
++    coarse: usize,
++    fine: usize,
++
++    pub fn total(self: RingWords) usize {
++        return self.coarse + self.fine;
++    }
++};
++
++/// Returns `(coarse, fine)` u32 word counts for a FITQ 2.0 ring of `n_steps` steps (FORMAT.md §3).
++pub fn ringWordCounts(c: Code, n_steps: usize) RingWords {
++    const s = c.spec();
++    const wc = (n_steps * @as(usize, s.kS) + 31) / 32;
++    const wf: usize = switch (s.f_bits) {
++        0 => 0,
++        1 => (n_steps + 7) / 8,
++        2 => n_steps / 4,
++        3 => (3 * n_steps + 7) / 8,
++        4 => n_steps / 2,
++        else => unreachable,
++    };
++    return .{ .coarse = wc, .fine = wf };
++}
++
++/// u32 words per `packedrow` row of width `d`: full 256-value pieces plus optional tail ring.
++pub fn rowWords(c: Code, d: usize) usize {
++    const s = c.spec();
++    const rem = d % 256;
++    const tail = if (rem > 0) ringWordCounts(c, rem / s.V).total() else 0;
++    return (d / 256) * @as(usize, s.W) + tail;
++}
++
++/// True iff `ring_vals` is a valid FITQ 2.0 ring width and every coarse/fine pad bit is zero.
++pub fn checkRingPadBits(c: Code, ring_bytes: []const u8, ring_vals: usize) bool {
++    const s = c.spec();
++    if (ring_vals == 0 or ring_vals > 256 or ring_vals % 32 != 0) return false;
++    if (s.V == 16 and ring_vals % 64 != 0) return false;
++    const n_steps = ring_vals / s.V;
++    if (n_steps * @as(usize, s.kS) < s.L or n_steps % 4 != 0) return false;
++    const rw = ringWordCounts(c, n_steps);
++    if (ring_bytes.len < rw.total() * 4) return false;
++    const cpad = 32 * rw.coarse - n_steps * @as(usize, s.kS);
++    if (cpad > 0 and (wordAt(ring_bytes, rw.coarse - 1) & ((@as(u32, 1) << @intCast(cpad)) - 1)) != 0) return false;
++    if (s.f_bits == 1 and n_steps % 8 == 4) {
++        if ((wordAt(ring_bytes, rw.coarse + rw.fine - 1) & 0xF0F0_F0F0) != 0) return false;
++    } else if (s.f_bits == 3 and n_steps % 8 == 4) {
++        if (((wordAt(ring_bytes, rw.coarse + rw.fine - 2) | wordAt(ring_bytes, rw.coarse + rw.fine - 1)) & 0xC0C0_C0C0) != 0) return false;
++    }
++    return true;
++}
++
++/// True iff `d` is a valid FITQ 2.0 `packedrow` width and the tail ring's pad bits are zero.
++pub fn checkRowPadBits(c: Code, row_bytes: []const u8, d: usize) bool {
++    const s = c.spec();
++    if (d == 0 or d % 32 != 0 or (s.V == 16 and d % 64 != 0)) return false;
++    if (row_bytes.len < rowWords(c, d) * 4) return false;
++    const rem = d % 256;
++    if (rem == 0) return true;
++    return checkRingPadBits(c, row_bytes[(d / 256) * @as(usize, s.W) * 4 ..], rem);
++}
++
++inline fn emitStep(comptime s: Spec, x: u32, t: usize, wf: []const u8, q: []u8) void {
++    const a = x *% K0[t & 3];
++    const b = x *% K1[t & 3];
++    switch (comptime s.fam) {
++        .q2, .q3, .q4 => {
++            const cv: u32 = switch (comptime s.fam) {
++                .q2 => nib(a),
++                .q3 => nib(a) +% (b & 0x0F0F0F0F),
++                .q4 => nib(a) +% nib(b),
++                else => unreachable,
++            };
++            const r = @as(u32, s.sc) *% cv +% @as(u32, s.delta) *% fineWord(wf, t, s.f_bits);
++            inline for (0..4) |ei| q[4 * t + ei] = @truncate(r >> (8 * ei));
++        },
++        .u4_v8, .q2_v8 => {
++            const ws = if (comptime s.fam == .u4_v8) [2]u32{ a & 0x0F0F0F0F, (a >> 4) & 0x0F0F0F0F } else [2]u32{ nib(a), nib(b) };
++            inline for (0..2) |qi| {
++                const r = @as(u32, s.sc) *% ws[qi];
++                inline for (0..4) |ei| q[8 * t + 4 * qi + ei] = @truncate(r >> (8 * ei));
++            }
++        },
++        .v16_lin, .v16_tern => {
++            const src = if (comptime s.fam == .v16_tern) a -% ((a >> 1) & 0x55555555) else a;
++            inline for (0..4) |qi| {
++                const r = @as(u32, s.sc) *% ((src >> (2 * qi)) & 0x03030303);
++                inline for (0..4) |ei| q[16 * t + 4 * qi + ei] = @truncate(r >> (8 * ei));
++            }
++        },
++    }
++}
++
++fn decodeRingCore(comptime c: Code, comptime full_256: bool, ring_bytes: []const u8, q: []u8) void {
++    const s = comptime c.spec();
++    const n_steps = if (full_256) comptime s.steps() else q.len / s.V;
++    const rw = if (full_256) comptime RingWords{ .coarse = s.coarseWords(), .fine = s.fineWords() } else ringWordCounts(c, n_steps);
++    const b = n_steps * @as(usize, s.kS);
++    const mask_l: u64 = if (s.L == 32) 0xFFFF_FFFF else (@as(u64, 1) << s.L) - 1;
++    std.debug.assert(q.len > 0 and q.len <= 256 and q.len % s.V == 0 and b >= s.L and ring_bytes.len >= rw.total() * 4);
++    const wf = ring_bytes[4 * rw.coarse ..];
++    if (full_256 or b == 32 * rw.coarse) {
++        for (0..n_steps) |t| {
++            const e = (t + 1) * @as(usize, s.kS);
++            const w = (e - 1) >> 5;
++            const comb = (@as(u64, wordAt(ring_bytes, (w + rw.coarse - 1) % rw.coarse)) << 32) | wordAt(ring_bytes, w);
++            const x: u32 = @intCast((comb >> @as(u6, @intCast(32 * (w + 1) - e))) & mask_l);
++            emitStep(s, x, t, wf, q);
++        }
++        return;
++    }
++    for (0..n_steps) |t| {
++        const first = ((t + 1) * @as(usize, s.kS) + b - s.L) % b;
++        const x: u32 = if (first + s.L <= b) bitsAt(ring_bytes, rw.coarse, first, s.L) else blk: {
++            const h = b - first;
++            break :blk (@as(u32, bitsAt(ring_bytes, rw.coarse, first, h)) << @intCast(s.L - h)) | bitsAt(ring_bytes, rw.coarse, 0, s.L - h);
++        };
++        emitStep(s, x, t, wf, q);
++    }
++}
++
+ /// Decodes one 16x16 FITQ 2.0 tile (`4 * W` little-endian bytes) to 256 u8 codes in row-major tile order.
+ pub fn decodeTile(c: Code, tile_bytes: []const u8, q: *[256]u8) void {
+     switch (c) {
+-        inline else => |code| decodeTileComptime(code, tile_bytes, q),
++        inline else => |code| decodeRingCore(code, true, tile_bytes, q),
+     }
+ }
+ 
+-fn decodeTileComptime(comptime c: Code, tile_bytes: []const u8, q: *[256]u8) void {
+-    const s = comptime c.spec();
+-    const n_steps = comptime s.steps();
+-    const w_c = comptime s.coarseWords();
+-    const mask_l: u64 = if (s.L == 32) 0xFFFF_FFFF else (@as(u64, 1) << s.L) - 1;
+-    std.debug.assert(tile_bytes.len >= @as(usize, s.W) * 4);
+-    const wf = tile_bytes[4 * w_c ..];
++/// Decodes one FITQ 2.0 ring (`q.len <= 256`, `q.len % 32 == 0`, `V=16 => q.len % 64 == 0`) to u8 codes.
++pub fn decodeRing(c: Code, ring_bytes: []const u8, q: []u8) void {
++    switch (c) {
++        inline else => |code| decodeRingCore(code, false, ring_bytes, q),
++    }
++}
+ 
+-    for (0..n_steps) |t| {
+-        const e = (t + 1) * @as(usize, s.kS);
+-        const w = (e - 1) >> 5;
+-        const p_w = wordAt(tile_bytes, (w + w_c - 1) % w_c);
+-        const c_w = wordAt(tile_bytes, w);
+-        const shift: u6 = @intCast(32 * (w + 1) - e);
+-        const x: u32 = @intCast((((@as(u64, p_w) << 32) | @as(u64, c_w)) >> shift) & mask_l);
+-        const phase = t & 3;
+-        const a = x *% K0[phase];
+-        const b = x *% K1[phase];
+-
+-        switch (comptime s.fam) {
+-            .q2, .q3, .q4 => {
+-                const cv: u32 = switch (comptime s.fam) {
+-                    .q2 => nib(a),
+-                    .q3 => nib(a) +% (b & 0x0F0F0F0F),
+-                    .q4 => nib(a) +% nib(b),
+-                    else => unreachable,
+-                };
+-                const fv = fineWord(wf, t, s.f_bits);
+-                const r = @as(u32, s.sc) *% cv +% @as(u32, s.delta) *% fv;
+-                inline for (0..4) |ei| q[4 * t + ei] = @truncate(r >> (8 * ei));
+-            },
+-            .u4_v8, .q2_v8 => {
+-                const ws = if (comptime s.fam == .u4_v8)
+-                    [2]u32{ a & 0x0F0F0F0F, (a >> 4) & 0x0F0F0F0F }
+-                else
+-                    [2]u32{ nib(a), nib(b) };
+-                inline for (0..2) |qi| {
+-                    const r = @as(u32, s.sc) *% ws[qi];
+-                    inline for (0..4) |ei| q[8 * t + 4 * qi + ei] = @truncate(r >> (8 * ei));
+-                }
+-            },
+-            .v16_lin, .v16_tern => {
+-                const src = if (comptime s.fam == .v16_tern) a -% ((a >> 1) & 0x55555555) else a;
+-                inline for (0..4) |qi| {
+-                    const r = @as(u32, s.sc) *% ((src >> (2 * qi)) & 0x03030303);
+-                    inline for (0..4) |ei| q[16 * t + 4 * qi + ei] = @truncate(r >> (8 * ei));
+-                }
+-            },
++/// Decodes one `packedrow` row of width `out_q.len` into raw u8 codes (full 256-val pieces + tail ring).
++pub fn decodePackedRowQ(c: Code, row_bytes: []const u8, out_q: []u8) void {
++    const d = out_q.len;
++    const wb = @as(usize, c.spec().W) * 4;
++    const full = d / 256;
++    std.debug.assert(row_bytes.len >= rowWords(c, d) * 4);
++    for (0..full) |p| decodeTile(c, row_bytes[p * wb ..][0..wb], out_q[p * 256 ..][0..256]);
++    const rem = d % 256;
++    if (rem > 0) decodeRing(c, row_bytes[full * wb ..], out_q[full * 256 ..][0..rem]);
++}
++
++/// Decodes one `packedrow` row with FP16 row scale and FP32 `unit` into `[]f32` or `[]u16` (BF16).
++pub fn decodePackedRow(c: Code, row_bytes: []const u8, scale_f16: u16, unit: f32, out: anytype) void {
++    const Elem = std.meta.Elem(@TypeOf(out));
++    comptime if (Elem != f32 and Elem != u16) @compileError("decodePackedRow: output element must be f32 or u16 (bf16)");
++    const dst: []Elem = out;
++    const s = c.spec();
++    const wb = @as(usize, s.W) * 4;
++    const sr = f16ToF32(scale_f16);
++    std.debug.assert(row_bytes.len >= rowWords(c, dst.len) * 4);
++    var q: [256]u8 = undefined;
++    var off: usize = 0;
++    var p: usize = 0;
++    while (off < dst.len) : (p += 1) {
++        const chunk = @min(@as(usize, 256), dst.len - off);
++        if (chunk == 256) decodeTile(c, row_bytes[p * wb ..][0..wb], &q) else decodeRing(c, row_bytes[p * wb ..], q[0..chunk]);
++        for (dst[off..][0..chunk], q[0..chunk]) |*o, qv| {
++            const w = weight(s, qv, unit, sr);
++            o.* = if (Elem == f32) w else f32ToBf16(w);
+         }
++        off += chunk;
+     }
+ }
+ 
+@@ -245,6 +373,87 @@ pub fn signBit(bits: []const u8, i: usize) u1 {
+     return @truncate(wordAt(bits, i / 32) >> @intCast(i % 32));
+ }
+ 
++/// Per-row summary returned by `quantizeA8Block128` (`xwsum = sum_b xscale[b] * sum_a[b]`).
++pub const A8Summary = struct { block_size: usize, n_blocks: usize, xwsum: f32 };
++
++/// Resolves effective A8 block width: `min(block_size, largest_pow2_divisor(k))` or `k` when null.
++pub fn resolveA8BlockSize(k: usize, block_size: ?usize) usize {
++    std.debug.assert(k > 0);
++    const b = block_size orelse return k;
++    std.debug.assert(b >= 16 and std.math.isPowerOfTwo(b));
++    return @min(b, k & (~k +% 1));
++}
++
++/// Exact IEEE-754 round-to-nearest-even for a finite FP32 value clamped to `[-127, 127]`.
++pub fn roundNearestEvenClamp127(v: f32) i8 {
++    const clamped = std.math.clamp(v, -127.0, 127.0);
++    const tr = @trunc(clamped);
++    const diff = clamped - tr;
++    const ti: i32 = @intFromFloat(tr);
++    if (diff > 0.5) return @intCast(ti + 1);
++    if (diff < -0.5) return @intCast(ti - 1);
++    if (diff == 0.5 and (@abs(ti) & 1) == 1) return @intCast(ti + 1);
++    if (diff == -0.5 and (@abs(ti) & 1) == 1) return @intCast(ti - 1);
++    return @intCast(ti);
++}
++
++/// Normative FITQ 2.0 dynamic A8 quantizer (FORMAT.md §4): 1e-8 floor, IEEE RNE ties-to-even, NaN/Inf safe.
++pub fn quantizeA8Block128(
++    x: []const f32,
++    block_size: ?usize,
++    a_out: []i8,
++    xscale_out: []f32,
++    sum_a_out: ?[]i32,
++) A8Summary {
++    const b_eff = resolveA8BlockSize(x.len, block_size);
++    const n_blocks = x.len / b_eff;
++    std.debug.assert(a_out.len >= x.len and xscale_out.len >= n_blocks);
++    if (sum_a_out) |sa| std.debug.assert(sa.len >= n_blocks);
++    var xwsum: f32 = 0.0;
++    for (0..n_blocks) |bi| {
++        const xb = x[bi * b_eff ..][0..b_eff];
++        const ab = a_out[bi * b_eff ..][0..b_eff];
++        var has_nan = false;
++        var amax: f32 = 0.0;
++        for (xb) |v| {
++            if (std.math.isNan(v)) has_nan = true else amax = @max(amax, @abs(v));
++        }
++        if (has_nan) {
++            xscale_out[bi] = std.math.nan(f32);
++            @memset(ab, 0);
++            if (sum_a_out) |sa| sa[bi] = 0;
++            xwsum = std.math.nan(f32);
++            continue;
++        }
++        if (std.math.isInf(amax)) {
++            const inf = std.math.inf(f32);
++            xscale_out[bi] = inf;
++            var sa_blk: i32 = 0;
++            for (xb, ab) |v, *dst| {
++                const q: i8 = if (std.math.isPositiveInf(v)) 127 else if (std.math.isNegativeInf(v)) -127 else 0;
++                dst.* = q;
++                sa_blk += q;
++            }
++            if (sum_a_out) |sa| sa[bi] = sa_blk;
++            xwsum += inf * @as(f32, @floatFromInt(sa_blk));
++            continue;
++        }
++        if (amax < 1e-8) amax = 1e-8;
++        const s_inv: f32 = 127.0 / amax;
++        const xsc: f32 = amax / 127.0;
++        xscale_out[bi] = xsc;
++        var sa_blk: i32 = 0;
++        for (xb, ab) |v, *dst| {
++            const q = roundNearestEvenClamp127(v * s_inv);
++            dst.* = q;
++            sa_blk += q;
++        }
++        if (sum_a_out) |sa| sa[bi] = sa_blk;
++        xwsum += xsc * @as(f32, @floatFromInt(sa_blk));
++    }
++    return .{ .block_size = b_eff, .n_blocks = n_blocks, .xwsum = xwsum };
++}
++
+ /// Decodes a FITQ 2.0 matrix (non-null `c`: input-major `[K/16, N/16, W]`; null: `plain8` `[N, K]`) to `[N, K]`.
+ pub fn decodeMatrixRotated(
+     c: ?Code,
+@@ -264,26 +473,19 @@ pub fn decodeMatrixRotated(
+         const tile_bytes = @as(usize, s.W) * 4;
+         std.debug.assert(streams_or_u8.len >= tk * tn * tile_bytes);
+         var tile: [256]u8 = undefined;
+-        for (0..tk) |tki| {
+-            for (0..tn) |tni| {
+-                const off = (tki * tn + tni) * tile_bytes;
+-                decodeTile(code, streams_or_u8[off..][0..tile_bytes], &tile);
+-                for (0..16) |r| {
+-                    const row = 16 * tni + r;
+-                    const sr: f32 = @bitCast(wordAt(s_row_f32, row));
+-                    const dst = out_nk[row * k + 16 * tki ..][0..16];
+-                    const src = tile[16 * r ..][0..16];
+-                    for (dst, src) |*o, qv| o.* = weight(s, qv, unit, sr);
+-                }
++        for (0..tk) |tki| for (0..tn) |tni| {
++            decodeTile(code, streams_or_u8[(tki * tn + tni) * tile_bytes ..][0..tile_bytes], &tile);
++            for (0..16) |r| {
++                const row = 16 * tni + r;
++                const sr: f32 = @bitCast(wordAt(s_row_f32, row));
++                for (out_nk[row * k + 16 * tki ..][0..16], tile[16 * r ..][0..16]) |*o, qv| o.* = weight(s, qv, unit, sr);
+             }
+-        }
++        };
+     } else {
+         std.debug.assert(streams_or_u8.len >= n * k);
+         for (0..n) |row| {
+             const sr: f32 = @bitCast(wordAt(s_row_f32, row));
+-            const dst = out_nk[row * k ..][0..k];
+-            const src = streams_or_u8[row * k ..][0..k];
+-            for (dst, src) |*o, uv| o.* = plain8Weight(uv, sr);
++            for (out_nk[row * k ..][0..k], streams_or_u8[row * k ..][0..k]) |*o, uv| o.* = plain8Weight(uv, sr);
+         }
+     }
+ }
+@@ -293,14 +495,12 @@ pub fn hadamardF64(x: []f64, b: usize, stride: usize) void {
+     var h: usize = 1;
+     while (h < b) : (h *= 2) {
+         var i: usize = 0;
+-        while (i < b) : (i += 2 * h) {
+-            for (i..i + h) |j| {
+-                const a = x[j * stride];
+-                const d = x[(j + h) * stride];
+-                x[j * stride] = a + d;
+-                x[(j + h) * stride] = a - d;
+-            }
+-        }
++        while (i < b) : (i += 2 * h) for (i..i + h) |j| {
++            const a = x[j * stride];
++            const d = x[(j + h) * stride];
++            x[j * stride] = a + d;
++            x[(j + h) * stride] = a - d;
++        };
+     }
+     const root = @sqrt(@as(f64, @floatFromInt(b)));
+     for (0..b) |j| x[j * stride] /= root;
+@@ -325,23 +525,19 @@ pub fn decodeMatrixOriginal(
+     decodeMatrixRotated(c, streams_or_u8, s_row_f32, n, k, unit, out_nk);
+     const x = scratch_f64[0 .. n * k];
+     for (x, out_nk[0 .. n * k]) |*d, s| d.* = s;
+-    if (rot_in > 1) {
+-        for (0..n) |i| {
+-            const row = x[i * k ..][0..k];
+-            var j: usize = 0;
+-            while (j < k) : (j += rot_in) hadamardF64(row[j..], rot_in, 1);
+-            for (row, 0..) |*v, col| if (signBit(sign_in_bits, col) == 1) {
+-                v.* *= -1.0;
+-            };
+-        }
+-    }
++    if (rot_in > 1) for (0..n) |i| {
++        const row = x[i * k ..][0..k];
++        var j: usize = 0;
++        while (j < k) : (j += rot_in) hadamardF64(row[j..], rot_in, 1);
++        for (row, 0..) |*v, col| if (signBit(sign_in_bits, col) == 1) {
++            v.* *= -1.0;
++        };
++    };
+     if (rot_out > 1) {
+         var i: usize = 0;
+-        while (i < n) : (i += rot_out) {
+-            for (0..k) |col| hadamardF64(x[i * k + col ..], rot_out, k);
+-        }
+-        for (0..n) |row| if (signBit(out_signs_bits, row) == 1) {
+-            for (x[row * k ..][0..k]) |*v| v.* *= -1.0;
++        while (i < n) : (i += rot_out) for (0..k) |col| hadamardF64(x[i * k + col ..], rot_out, k);
++        for (0..n) |row| if (signBit(out_signs_bits, row) == 1) for (x[row * k ..][0..k]) |*v| {
++            v.* *= -1.0;
+         };
+     }
+     for (out_nk[0 .. n * k], x) |*o, v| o.* = @floatCast(v);
+diff --git a/zig/src/core/fitq2_records.zig b/zig/src/core/fitq2_records.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..35db3f6115a35c6cd34231c648473b1ee367cedb
+--- /dev/null
++++ b/zig/src/core/fitq2_records.zig
+@@ -0,0 +1,350 @@
++//! FITQ 2.0 manifest record parsing, shard metadata validation, part geometry, and payload value checks.
++
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const Sha256 = std.crypto.hash.sha2.Sha256;
++const st = @import("safetensors.zig");
++const json = @import("fitq_json.zig");
++const check = @import("fitq_check.zig");
++const payload = @import("fitq_payload.zig");
++const codes = @import("fitq2_codes.zig");
++const fitq2 = @import("fitq2.zig");
++
++const Refusal = fitq2.Refusal;
++const ShardMeta = fitq2.ShardMeta;
++const Head = fitq2.Head;
++const refuse = fitq2.refuse;
++
++pub const PartBinding = struct { logical: []const u8, st_name: []const u8 };
++pub const Entry2 = struct { name: []const u8, shard: ?usize, parts: []const PartBinding, part_slices: [][]const u8, digest: [32]u8, record: ?*check.Record };
++pub const ParsedManifest = struct { head: Head, entries: []Entry2 };
++
++pub fn lowerHex64(s: []const u8) bool {
++    if (s.len != 64) return false;
++    for (s) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
++    return true;
++}
++
++fn isSafeShardFile(name: []const u8) bool {
++    if (name.len == 0 or name[0] == '.' or !std.mem.endsWith(u8, name, ".safetensors") or std.mem.indexOf(u8, name, "..") != null) return false;
++    for (name) |c| if (c == '/' or c == '\\' or c < 0x20 or c == 0x7F) return false;
++    return true;
++}
++
++pub fn nodeReal(n: json.Node) ?f64 {
++    return switch (n.v) {
++        .real => |r| r,
++        .int => |s| std.fmt.parseFloat(f64, s) catch null,
++        else => null,
++    };
++}
++
++fn reqField(node: json.Node, key: []const u8, name: []const u8, why: ?*check.Why) Refusal!json.Node {
++    return node.get(key) orelse refuse(why, error.BadRecordKeys, "tensors['{s}']: key {s} missing", .{ name, key });
++}
++
++fn reqStr(node: json.Node, key: []const u8, name: []const u8, why: ?*check.Why) Refusal![]const u8 {
++    return (try reqField(node, key, name, why)).string() orelse refuse(why, error.BadFieldType, "tensors['{s}'].{s}: not string", .{ name, key });
++}
++
++/// Parses optional `meta.a8_block_size`: absent -> 128, null -> whole-row, else power-of-2 integer >= 16.
++pub fn parseA8BlockSize(meta: json.Node, why: ?*check.Why) Refusal!?usize {
++    const node = meta.get("a8_block_size") orelse return fitq2.default_a8_block_size;
++    if (node.v == .null) return null;
++    const u = node.uint() orelse return refuse(why, error.BadFieldType, "meta.a8_block_size: must be null or power-of-2 integer >= 16", .{});
++    if (u < 16 or !std.math.isPowerOfTwo(u) or u > check.max_dim)
++        return refuse(why, error.BadFieldType, "meta.a8_block_size: {d} is not a power of two >= 16", .{u});
++    return std.math.cast(usize, u) orelse refuse(why, error.BadFieldType, "meta.a8_block_size: value too large", .{});
++}
++
++fn parseShards(a: Allocator, meta: json.Node, why: ?*check.Why) !struct { list: []ShardMeta, total: u64 } {
++    const sn = meta.get("shards") orelse return refuse(why, error.BadShards, "meta.shards: missing", .{});
++    if (sn.v != .array or sn.v.array.len == 0) return refuse(why, error.BadShards, "meta.shards: empty or not array", .{});
++    const list = try a.alloc(ShardMeta, sn.v.array.len);
++    var total: u64 = 0;
++    for (sn.v.array, list, 0..) |item, *dst, idx| {
++        if (item.object() == null) return refuse(why, error.BadShards, "meta.shards[{d}]: not object", .{idx});
++        const file = (item.get("file") orelse return refuse(why, error.BadShards, "meta.shards[{d}].file: missing", .{idx})).string() orelse "";
++        if (!isSafeShardFile(file)) return refuse(why, error.BadShards, "meta.shards[{d}].file: unsafe '{s}'", .{ idx, file });
++        for (list[0..idx]) |prev| if (std.mem.eql(u8, prev.file, file)) return refuse(why, error.BadShards, "meta.shards[{d}]: duplicate '{s}'", .{ idx, file });
++        const bytes = (item.get("bytes") orelse return refuse(why, error.BadShards, "meta.shards[{d}].bytes: missing", .{idx})).uint() orelse 0;
++        const doff = (item.get("data_offset") orelse return refuse(why, error.BadShards, "meta.shards[{d}].data_offset: missing", .{idx})).uint() orelse 0;
++        const hex = (item.get("sha256") orelse return refuse(why, error.BadShards, "meta.shards[{d}].sha256: missing", .{idx})).string() orelse "";
++        const grp: []const u8 = if (item.get("group")) |gn| blk: {
++            const s = gn.string() orelse return refuse(why, error.BadShards, "meta.shards[{d}].group: not string", .{idx});
++            if (s.len == 0) return refuse(why, error.BadShards, "meta.shards[{d}].group: empty", .{idx});
++            break :blk s;
++        } else "";
++        if (bytes < 8 or doff < 8 or doff > bytes or !lowerHex64(hex))
++            return refuse(why, error.BadShards, "meta.shards[{d}]: invalid shard metadata", .{idx});
++        total = std.math.add(u64, total, bytes) catch return refuse(why, error.BadShards, "meta.shards: bytes overflow", .{});
++        dst.* = .{ .file = file, .bytes = bytes, .data_offset = doff, .sha256 = payload.digestOf(hex), .group = grp };
++    }
++    return .{ .list = list, .total = total };
++}
++
++fn allowedKeyV2(k: check.Kind, key: []const u8) bool {
++    for ([_][]const u8{ "kind", "layer", "parts", "role", "shape", "shard" }) |c| if (std.mem.eql(u8, c, key)) return true;
++    const extra: []const []const u8 = switch (k) {
++        .@"packed" => &.{ "L", "V", "centre", "code", "effort", "kS", "rot_in", "rot_out", "sign_in", "tile_order", "unit" },
++        .plain8 => &.{ "effort", "rot_in", "rot_out", "sign_in" },
++        .int8row => &.{},
++        .packedrow => &.{ "L", "V", "centre", "code", "effort", "kS", "unit" },
++        .exact => &.{"dtype"},
++        .signs => &.{ "block", "n" },
++    };
++    for (extra) |c| if (std.mem.eql(u8, c, key)) return true;
++    return false;
++}
++
++fn parseShardIdx(node: json.Node, name: []const u8, n_shards: usize, why: ?*check.Why) Refusal!?usize {
++    const sn = node.get("shard") orelse return null;
++    const u = sn.uint() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].shard: not uint", .{name});
++    if (u >= n_shards) return refuse(why, error.BadShards, "tensors['{s}'].shard: {d} >= {d}", .{ name, u, n_shards });
++    return @intCast(u);
++}
++
++fn parsePartsMap(a: Allocator, name: []const u8, node: json.Node, why: ?*check.Why) ![]PartBinding {
++    const pm = (try reqField(node, "parts", name, why)).object() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].parts: not object", .{name});
++    if (pm.len == 0) return refuse(why, error.BadParts, "tensors['{s}'].parts: empty", .{name});
++    const out = try a.alloc(PartBinding, pm.len);
++    for (pm, out) |m, *b| {
++        const s = m.node.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].parts['{s}']: not string", .{ name, m.key });
++        if (s.len == 0) return refuse(why, error.BadParts, "tensors['{s}'].parts['{s}']: empty", .{ name, m.key });
++        b.* = .{ .logical = m.key, .st_name = s };
++    }
++    return out;
++}
++
++fn parseCodeV2(r: *check.Record, node: json.Node, is_matrix: bool, why: ?*check.Why) Refusal!void {
++    const name = r.name;
++    const ct = try reqStr(node, "code", name, why);
++    if (codes.isV1ForbiddenName(ct)) return refuse(why, error.BadCode, "tensors['{s}'].code: FITQ 1.0 code '{s}' illegal in 2.0", .{ name, ct });
++    const c = codes.Code.parse(ct) orelse return refuse(why, error.UnknownCode, "tensors['{s}'].code: unknown '{s}'", .{ name, ct });
++    const s = c.spec();
++    r.code2 = c;
++    r.s_row_f32 = is_matrix;
++    r.input_major = is_matrix;
++    if (node.get("effort")) |ef| r.effort = ef.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].effort: not string", .{name});
++    if (is_matrix) {
++        if (node.get("tile_order")) |to| if (!std.mem.eql(u8, to.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].tile_order: not string", .{name}), fitq2.expected_tile_order))
++            return refuse(why, error.BadTileOrder, "tensors['{s}'].tile_order: not '{s}'", .{ name, fitq2.expected_tile_order });
++    }
++    for ([_]struct { []const u8, u64 }{ .{ "L", s.L }, .{ "V", s.V }, .{ "kS", s.kS } }) |kv| if (node.get(kv[0])) |kn| {
++        if ((kn.uint() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].{s}: not uint", .{ name, kv[0] })) != kv[1])
++            return refuse(why, error.BadCodeConstant, "tensors['{s}'].{s}: mismatch", .{ name, kv[0] });
++    };
++    if (node.get("centre")) |cn| if ((nodeReal(cn) orelse return refuse(why, error.BadFieldType, "tensors['{s}'].centre: not numeric", .{name})) != s.centre())
++        return refuse(why, error.BadCodeConstant, "tensors['{s}'].centre: mismatch", .{name});
++    const uv = nodeReal(try reqField(node, "unit", name, why)) orelse return refuse(why, error.BadFieldType, "tensors['{s}'].unit: not numeric", .{name});
++    const u32v: f32 = if (std.math.isFinite(uv) and uv > 0) @floatCast(uv) else return refuse(why, error.BadUnit, "tensors['{s}'].unit: not finite positive", .{name});
++    if (@as(f64, u32v) != uv or !codes.isNormalPositiveF32(@bitCast(u32v)))
++        return refuse(why, error.BadUnit, "tensors['{s}'].unit: not exact normal positive FP32", .{name});
++    r.unit = uv;
++}
++
++fn checkPackedRowWidth(r: *const check.Record, why: ?*check.Why) Refusal!void {
++    const d = r.shape[1];
++    const s = r.code2.?.spec();
++    if (d % 32 != 0) return refuse(why, error.BadShape, "tensors['{s}'].shape: d = {d} not multiple of 32", .{ r.name, d });
++    if (s.V == 16 and d % 64 != 0) return refuse(why, error.BadShape, "tensors['{s}'].shape: V=16 code requires d multiple of 64 (got {d})", .{ r.name, d });
++    const rem = d % 256;
++    if (rem > 0) {
++        const ns = rem / s.V;
++        if (ns * @as(usize, s.kS) < s.L or ns % 4 != 0)
++            return refuse(why, error.BadShape, "tensors['{s}'].shape: tail width {d} invalid for {s}", .{ r.name, rem, r.code2.?.name() });
++    }
++}
++
++fn parseRecordV2(a: Allocator, name: []const u8, node: json.Node, tensors: json.Node, n_shards: usize, why: ?*check.Why) !struct { rec: check.Record, shard: ?usize, parts: []PartBinding } {
++    const members = node.object() orelse return refuse(why, error.BadFieldType, "tensors['{s}']: not object", .{name});
++    const kt = try reqStr(node, "kind", name, why);
++    const kind = check.Kind.parse(kt) orelse return refuse(why, error.UnknownKind, "tensors['{s}'].kind: unknown '{s}'", .{ name, kt });
++    for (members) |m| if (!allowedKeyV2(kind, m.key)) return refuse(why, error.UnknownRecordKey, "tensors['{s}']: unknown key '{s}'", .{ name, m.key });
++    var r: check.Record = .{ .name = name, .kind = kind, .layer = (try reqField(node, "layer", name, why)).int() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].layer: not int", .{name}), .role = try reqStr(node, "role", name, why), .rank = 0, .shape = @splat(1) };
++    try check.parseShape(&r, node, why);
++    const shard_idx = try parseShardIdx(node, name, n_shards, why);
++    const bindings = try parsePartsMap(a, name, node, why);
++    switch (kind) {
++        .@"packed" => {
++            try check.checkMatrix(&r, node, tensors, why);
++            try parseCodeV2(&r, node, true, why);
++        },
++        .plain8 => {
++            try check.checkMatrix(&r, node, tensors, why);
++            r.s_row_f32 = true;
++            if (node.get("effort")) |ef| r.effort = ef.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].effort: not string", .{name});
++        },
++        .int8row => {
++            if (r.rank != 2 or r.shape[0] < 1 or r.shape[1] < 1)
++                return refuse(why, error.BadShape, "tensors['{s}'].shape: not [R, d] with R, d >= 1", .{name});
++        },
++        .packedrow => {
++            if (r.rank != 2 or r.shape[0] < 1 or r.shape[1] < 1)
++                return refuse(why, error.BadShape, "tensors['{s}'].shape: not [R, d] with R, d >= 1", .{name});
++            try parseCodeV2(&r, node, false, why);
++            try checkPackedRowWidth(&r, why);
++        },
++        .exact => try check.checkExact(&r, node, why),
++        .signs => try check.checkSigns(&r, node, why),
++    }
++    var pbuf: [3]check.PartRef = undefined;
++    const want = check.expectedParts(&r, &pbuf) orelse return refuse(why, error.BadShape, "tensors['{s}'].shape: overflow", .{name});
++    for (want) |w| for (bindings) |b| if (std.mem.eql(u8, b.logical, w.name)) break else {} else return refuse(why, error.BadParts, "tensors['{s}'].parts: missing '{s}'", .{ name, w.name });
++    if (bindings.len != want.len) for (bindings) |b| for (want) |w| if (std.mem.eql(u8, w.name, b.logical)) break else {} else return refuse(why, error.UnknownPart, "tensors['{s}'].parts: unexpected '{s}'", .{ name, b.logical });
++    return .{ .rec = r, .shard = shard_idx, .parts = bindings };
++}
++
++/// Parses and validates canonical `fitq_manifest.json` text, signature, `weights_sha256`, and all records.
++pub fn parseManifest(a: Allocator, text: []const u8, every: bool, why: ?*check.Why) !ParsedManifest {
++    var fail: json.Fail = .{};
++    const root = json.parse(a, text, &fail) catch |err| switch (err) {
++        error.OutOfMemory => return error.OutOfMemory,
++        else => |e| return refuse(why, e, "manifest: {s} at byte {d}", .{ fail.what, fail.at }),
++    };
++    const top = root.object() orelse return refuse(why, error.BadTopLevel, "manifest: not JSON object", .{});
++    const keys = [_][]const u8{ "format", "meta", "tensors", "tile_order", "version" };
++    if (top.len != keys.len) return refuse(why, error.BadTopLevel, "manifest: wrong top-level keys", .{});
++    for (top, keys) |m, k| if (!std.mem.eql(u8, m.key, k)) return refuse(why, error.BadTopLevel, "manifest: wrong top-level keys", .{});
++    if (!std.mem.eql(u8, root.get("format").?.string() orelse "", "FITQ")) return refuse(why, error.BadFormatName, "manifest.format != 'FITQ'", .{});
++    if (root.get("version").?.uint() != 2) return refuse(why, error.BadVersion, "manifest.version != 2", .{});
++    if (!std.mem.eql(u8, root.get("tile_order").?.string() orelse "", fitq2.expected_tile_order))
++        return refuse(why, error.BadTileOrder, "manifest.tile_order != '{s}'", .{fitq2.expected_tile_order});
++    const meta = root.get("meta").?;
++    if (meta.object() == null) return refuse(why, error.BadFieldType, "manifest.meta: not object", .{});
++    const snap = if (meta.get("snapshot")) |sn| switch (sn.v) {
++        .null => null,
++        .string => |s| s,
++        else => return refuse(why, error.BadFieldType, "meta.snapshot: not string or null", .{}),
++    } else null;
++    try check.checkNames(meta, why);
++    const a8_block_size = try parseA8BlockSize(meta, why);
++    if (meta.get("required_features")) |rf| if (rf.v != .null) {
++        if (rf.v != .array) return refuse(why, error.BadFieldType, "meta.required_features: not array", .{});
++        for (rf.v.array) |item| {
++            const feat = item.string() orelse return refuse(why, error.BadFieldType, "meta.required_features: non-string", .{});
++            if (feat.len == 0) return refuse(why, error.BadFieldType, "meta.required_features: empty", .{});
++            return refuse(why, error.UnsupportedFeature, "meta.required_features: unsupported '{s}'", .{feat});
++        }
++    };
++    const partial = try check.parsePartial(a, meta, why);
++    const shards = try parseShards(a, meta, why);
++    const tensors = root.get("tensors").?;
++    const tmembers = tensors.object() orelse return refuse(why, error.BadFieldType, "tensors: not object", .{});
++    if (tmembers.len == 0) return refuse(why, error.EmptyTensors, "tensors: empty", .{});
++    const ts = meta.get("tensor_sha256") orelse return refuse(why, error.MissingIntegrity, "meta.tensor_sha256: missing", .{});
++    const sig = meta.get("signature") orelse return refuse(why, error.MissingIntegrity, "meta.signature: missing", .{});
++    const ws = meta.get("weights_sha256") orelse return refuse(why, error.MissingIntegrity, "meta.weights_sha256: missing", .{});
++    const tsm = ts.object() orelse return refuse(why, error.BadTensorHashes, "meta.tensor_sha256: not object", .{});
++    if (tsm.len != tmembers.len) return refuse(why, error.BadTensorHashes, "meta.tensor_sha256: count mismatch", .{});
++    const sig_hex = sig.string() orelse "";
++    if (!lowerHex64(sig_hex) or sig.end - sig.begin != 66 or !std.mem.eql(u8, &payload.signatureStored(text, sig), &payload.digestOf(sig_hex)))
++        return refuse(why, error.SignatureMismatch, "meta.signature: mismatch", .{});
++
++    const entries = try a.alloc(Entry2, tmembers.len);
++    var known: std.ArrayList(check.Record) = try .initCapacity(a, tmembers.len);
++    var skips: std.ArrayList(check.Skipped) = .empty;
++    for (tmembers, tsm, entries) |tm, hm, *ent| {
++        if (!std.mem.eql(u8, tm.key, hm.key)) return refuse(why, error.BadTensorHashes, "meta.tensor_sha256: keys != tensors", .{});
++        const hhex = hm.node.string() orelse "";
++        if (!lowerHex64(hhex)) return refuse(why, error.BadTensorHashes, "meta.tensor_sha256['{s}']: bad hex", .{hm.key});
++        var local: check.Why = .{};
++        if (parseRecordV2(a, tm.key, tm.node, tensors, shards.list.len, &local)) |res| {
++            known.appendAssumeCapacity(res.rec);
++            ent.* = .{ .name = tm.key, .shard = res.shard, .parts = res.parts, .part_slices = try a.alloc([]const u8, res.parts.len), .digest = payload.digestOf(hhex), .record = &known.items[known.items.len - 1] };
++        } else |err| switch (err) {
++            error.OutOfMemory => return error.OutOfMemory,
++            else => |re| {
++                if (!check.skippable(re)) return refuse(why, re, "{s}", .{local.text()});
++                if (every) return refuse(why, re, "{s} (needed: every record)", .{local.text()});
++                const sh_i = try parseShardIdx(tm.node, tm.key, shards.list.len, why);
++                const bindings = try parsePartsMap(a, tm.key, tm.node, why);
++                const role = try reqStr(tm.node, "role", tm.key, why);
++                if ((try reqField(tm.node, "layer", tm.key, why)).int() == null or (try reqField(tm.node, "shape", tm.key, why)).v != .array)
++                    return refuse(why, error.BadFieldType, "tensors['{s}']: bad layer/shape", .{tm.key});
++                try skips.append(a, .{ .name = tm.key, .err = @errorCast(re), .why = try a.dupe(u8, local.text()), .role = role, .refs = &.{} });
++                ent.* = .{ .name = tm.key, .shard = sh_i, .parts = bindings, .part_slices = try a.alloc([]const u8, bindings.len), .digest = payload.digestOf(hhex), .record = null };
++            },
++        }
++    }
++    const computed_w = fitq2.weightsSha256(text, ts, tensors) catch |err| return refuse(why, err, "meta.weights_sha256: invalid", .{});
++    const w_hex = ws.string() orelse "";
++    if (!lowerHex64(w_hex) or !std.mem.eql(u8, &computed_w, &payload.digestOf(w_hex)))
++        return refuse(why, error.WeightsMismatch, "meta.weights_sha256: mismatch", .{});
++    return .{
++        .head = .{
++            .text = text,
++            .root = root,
++            .meta = meta,
++            .tensors = tensors,
++            .snapshot = snap,
++            .partial = partial,
++            .a8_block_size = a8_block_size,
++            .shards = shards.list,
++            .records = known.items,
++            .skipped = skips.items,
++            .weights_sha256 = computed_w,
++            .total_shard_bytes = shards.total,
++        },
++        .entries = entries,
++    };
++}
++
++/// Validates a safetensors entry's dtype and shape against a FITQ 2.0 record's logical part.
++pub fn checkPartEntry(r: *const check.Record, logical: []const u8, e: st.Entry, why: ?*check.Why) Refusal!void {
++    const n = r.shape[0];
++    const k = r.shape[1];
++    const sw = (std.math.add(u64, n, 31) catch return error.BadShape) / 32;
++    const ok: bool = switch (r.kind) {
++        .@"packed" => if (std.mem.eql(u8, logical, "streams")) e.dtype == .u32 and e.rank == 3 and e.shape[0] == k / 16 and e.shape[1] == n / 16 and e.shape[2] == r.code2.?.spec().W else if (std.mem.eql(u8, logical, "s_row")) e.dtype == .f32 and e.rank == 1 and e.shape[0] == n else std.mem.eql(u8, logical, "out_signs") and e.dtype == .u32 and e.rank == 1 and e.shape[0] == sw,
++        .plain8 => if (std.mem.eql(u8, logical, "u8")) e.dtype == .u8 and e.rank == 2 and e.shape[0] == n and e.shape[1] == k else if (std.mem.eql(u8, logical, "s_row")) e.dtype == .f32 and e.rank == 1 and e.shape[0] == n else std.mem.eql(u8, logical, "out_signs") and e.dtype == .u32 and e.rank == 1 and e.shape[0] == sw,
++        .int8row => if (std.mem.eql(u8, logical, "u8")) e.dtype == .u8 and e.rank == 2 and e.shape[0] == n and e.shape[1] == k else std.mem.eql(u8, logical, "scale") and e.dtype == .f16 and e.rank == 1 and e.shape[0] == n,
++        .packedrow => if (std.mem.eql(u8, logical, "streams")) e.dtype == .u32 and e.rank == 2 and e.shape[0] == n and e.shape[1] == codes.rowWords(r.code2.?, k) else std.mem.eql(u8, logical, "scale") and e.dtype == .f16 and e.rank == 1 and e.shape[0] == n,
++        .signs => std.mem.eql(u8, logical, "bits") and e.dtype == .u32 and e.rank == 1 and e.shape[0] == sw,
++        .exact => std.mem.eql(u8, logical, "data") and e.dtype == r.dtype.? and e.rank == r.rank and std.mem.eql(usize, e.shape[0..e.rank], r.shape[0..r.rank]),
++    };
++    if (!ok) return refuse(why, error.BadPartSize, "tensors['{s}'].parts['{s}']: safetensors dtype/shape mismatch", .{ r.name, logical });
++}
++
++fn hashBytes(h: *Sha256, bytes: []const u8) void {
++    var i: usize = 0;
++    while (i < bytes.len) : (i += 1 << 24) h.update(bytes[i..@min(bytes.len, i + (1 << 24))]);
++}
++
++/// Checks one FITQ 2.0 record's part SHA-256 digest and payload value invariants (scales, signs, pad bits, bool).
++pub fn checkEntryValues(ent: *const Entry2, why: *check.Why) ?Refusal {
++    var h = Sha256.init(.{});
++    for (ent.part_slices) |s| hashBytes(&h, s);
++    if (!std.mem.eql(u8, &h.finalResult(), &ent.digest))
++        return refuse(why, error.TensorHashMismatch, "meta.tensor_sha256['{s}']: part hash mismatch", .{ent.name});
++    const r = ent.record orelse return null;
++    if (r.kind == .@"packed" or r.kind == .plain8) {
++        var i: usize = 0;
++        while (i < r.parts.s_row.len) : (i += 4) if (!codes.isNormalPositiveF32(std.mem.readInt(u32, r.parts.s_row[i..][0..4], .little)))
++            return refuse(why, error.BadRowScale, "tensors['{s}'].parts['s_row']: row {d} not normal positive FP32", .{ r.name, i / 4 });
++    }
++    if (r.kind == .int8row or r.kind == .packedrow) {
++        var i: usize = 0;
++        while (i < r.parts.scale.len) : (i += 2) {
++            const b = std.mem.readInt(u16, r.parts.scale[i..][0..2], .little);
++            if (b & 0x7C00 == 0x7C00 or b & 0x7FFF == 0)
++                return refuse(why, error.BadRowScale, "tensors['{s}'].parts['scale']: row {d} not finite non-zero FP16", .{ r.name, i / 2 });
++        }
++    }
++    if (r.kind == .packedrow and r.shape[1] % 256 != 0) {
++        const c2 = r.code2.?;
++        const rb = 4 * codes.rowWords(c2, r.shape[1]);
++        for (0..r.shape[0]) |row| {
++            if (!codes.checkRowPadBits(c2, r.parts.streams[row * rb ..][0..rb], r.shape[1]))
++                return refuse(why, error.BadPadBits, "tensors['{s}'].parts['streams']: row {d} has non-zero pad bits", .{ r.name, row });
++        }
++    }
++    for ([_][]const u8{ "out_signs", "bits" }) |pn| {
++        const s = if (std.mem.eql(u8, pn, "out_signs")) r.parts.out_signs else r.parts.bits;
++        if (s.len > 0 and r.shape[0] % 32 != 0 and std.mem.readInt(u32, s[s.len - 4 ..][0..4], .little) >> @intCast(r.shape[0] % 32) != 0)
++            return refuse(why, error.BadSignBits, "tensors['{s}'].parts['{s}']: non-zero unused sign bits", .{ r.name, pn });
++    }
++    if (r.kind == .exact and r.dtype.? == .bool) for (r.parts.data, 0..) |b, i| if (b > 1)
++        return refuse(why, error.BadBool, "tensors['{s}'].parts['data']: BOOL byte {d} is {d}", .{ r.name, i, b });
++    return null;
++}
+diff --git a/zig/src/core/fitq2_rows_test.zig b/zig/src/core/fitq2_rows_test.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..c59b76996818c739c46c7ebb20e1e13d17595055
+--- /dev/null
++++ b/zig/src/core/fitq2_rows_test.zig
+@@ -0,0 +1,454 @@
++//! FITQ 2.0 packedrow, int8row, meta.a8_block_size, and block-128 dynamic A8 quantizer unit tests.
++
++const std = @import("std");
++const Sha256 = std.crypto.hash.sha2.Sha256;
++const fitq = @import("fitq.zig");
++const fitq2 = @import("fitq2.zig");
++const codes = @import("fitq2_codes.zig");
++const t = std.testing;
++
++fn shaHex(slices: []const []const u8) [64]u8 {
++    var h = Sha256.init(.{});
++    for (slices) |s| h.update(s);
++    var hex: [64]u8 = undefined;
++    _ = std.fmt.bufPrint(&hex, "{x}", .{h.finalResult()}) catch unreachable;
++    return hex;
++}
++
++fn detRingBytes(c: codes.Code, rvals: usize, out: []u8) usize {
++    const s = c.spec();
++    const ns = rvals / s.V;
++    const rw = codes.ringWordCounts(c, ns);
++    const total = rw.total();
++    var key_buf: [64]u8 = undefined;
++    for (0..total) |i| {
++        const key = std.fmt.bufPrint(&key_buf, "fitq20-golden:{s}:{d}:{d}", .{ c.name(), rvals, i }) catch unreachable;
++        var dig: [32]u8 = undefined;
++        Sha256.hash(key, &dig, .{});
++        @memcpy(out[4 * i ..][0..4], dig[0..4]);
++    }
++    const cpad = 32 * rw.coarse - ns * @as(usize, s.kS);
++    if (cpad > 0) {
++        const p = out[4 * (rw.coarse - 1) ..][0..4];
++        std.mem.writeInt(u32, p, std.mem.readInt(u32, p, .little) & ~((@as(u32, 1) << @intCast(cpad)) - 1), .little);
++    }
++    if (s.f_bits == 1 and ns % 8 == 4) {
++        const p = out[4 * (total - 1) ..][0..4];
++        std.mem.writeInt(u32, p, std.mem.readInt(u32, p, .little) & 0x0F0F_0F0F, .little);
++    } else if (s.f_bits == 3 and ns % 8 == 4) {
++        for (total - 2..total) |wi| {
++            const p = out[4 * wi ..][0..4];
++            std.mem.writeInt(u32, p, std.mem.readInt(u32, p, .little) & 0x3F3F_3F3F, .little);
++        }
++    }
++    return total * 4;
++}
++
++const RowVec = struct { code: codes.Code, rvals: usize, rw: usize, q_pfx: []const u8, w_pfx: []const u8, w0: u32 };
++
++const row_vectors = [_]RowVec{
++    .{ .code = .fq0p5, .rvals = 256, .rw = 4, .q_pfx = "3429ee2871be9cf8", .w_pfx = "14fb7ece3dd9f3f1", .w0 = 0xBE0077EF },
++    .{ .code = .fq0p75, .rvals = 256, .rw = 6, .q_pfx = "d97f0acf9dcd636e", .w_pfx = "3ae06c8c62a7be27", .w0 = 0x00000000 },
++    .{ .code = .fq1, .rvals = 256, .rw = 8, .q_pfx = "f58d5cefb38d2e88", .w_pfx = "d420de1069db2b34", .w0 = 0xBDD68821 },
++    .{ .code = .fq1p25, .rvals = 256, .rw = 10, .q_pfx = "e9d1f5d10a68711c", .w_pfx = "c519fb0012174884", .w0 = 0xBEB21433 },
++    .{ .code = .fq1p5, .rvals = 256, .rw = 12, .q_pfx = "ac68a90634368983", .w_pfx = "9503d1343c09e363", .w0 = 0xBE803F02 },
++    .{ .code = .fq1p75, .rvals = 256, .rw = 14, .q_pfx = "0c83bae2730eed22", .w_pfx = "0627a514c433bd12", .w0 = 0x00000000 },
++    .{ .code = .fq2, .rvals = 256, .rw = 16, .q_pfx = "7049d735be08f3ce", .w_pfx = "3729b179405e3fe6", .w0 = 0xBEA04637 },
++    .{ .code = .fq2p5, .rvals = 256, .rw = 20, .q_pfx = "d2317eb2897cf5b9", .w_pfx = "0be694f045ad9e7a", .w0 = 0xBF160448 },
++    .{ .code = .fq3, .rvals = 256, .rw = 24, .q_pfx = "0058c66473e856b9", .w_pfx = "dec3236cc3f819e2", .w0 = 0x3EE4E1DC },
++    .{ .code = .fq3p5, .rvals = 256, .rw = 28, .q_pfx = "798bdbc502329de4", .w_pfx = "402ed91749732fd3", .w0 = 0x00000000 },
++    .{ .code = .fq4, .rvals = 256, .rw = 32, .q_pfx = "cba908ecff26861c", .w_pfx = "539b47d613763152", .w0 = 0x3F3373FF },
++    .{ .code = .fq4p5, .rvals = 256, .rw = 36, .q_pfx = "74adc82d45f07c60", .w_pfx = "26f1b5e1963baac6", .w0 = 0x3F0E35F5 },
++    .{ .code = .fq5, .rvals = 256, .rw = 40, .q_pfx = "0ba037af22e7e102", .w_pfx = "c8284087d121a2bf", .w0 = 0x3E8FA834 },
++    .{ .code = .fq5p5, .rvals = 256, .rw = 44, .q_pfx = "892e16325c5761d9", .w_pfx = "6f2e57b56a254d3a", .w0 = 0x3EE971BD },
++    .{ .code = .fq6, .rvals = 256, .rw = 48, .q_pfx = "380201c357e5f8a0", .w_pfx = "16696f79a1f3b1ad", .w0 = 0xBE41D157 },
++    .{ .code = .fq0p5, .rvals = 64, .rw = 1, .q_pfx = "6f6e39c58139fb66", .w_pfx = "7eb9a6670a2941a1", .w0 = 0x3E0077EF },
++    .{ .code = .fq0p75, .rvals = 192, .rw = 5, .q_pfx = "44c68b1d8cd41f14", .w_pfx = "59d9fe4727e400a9", .w0 = 0x3EDAE853 },
++    .{ .code = .fq1, .rvals = 160, .rw = 5, .q_pfx = "2fb0bd800db4ff21", .w_pfx = "9dacf69a9fe0cc00", .w0 = 0x3E32C6C6 },
++    .{ .code = .fq5p5, .rvals = 128, .rw = 22, .q_pfx = "f367341652c530b8", .w_pfx = "2f0d1a16dc66c2c0", .w0 = 0x3D382005 },
++    .{ .code = .fq1p75, .rvals = 96, .rw = 6, .q_pfx = "bd66f01a3418ec7e", .w_pfx = "2445c3e96fcce423", .w0 = 0xBEA4E34C },
++    .{ .code = .fq2p5, .rvals = 96, .rw = 8, .q_pfx = "b88975003483aec4", .w_pfx = "5b2014cb1d52c10b", .w0 = 0x3CB1CC30 },
++    .{ .code = .fq3, .rvals = 64, .rw = 6, .q_pfx = "a21aae9e0de0aca0", .w_pfx = "0a41e7f66eab9f61", .w0 = 0x3E989692 },
++    .{ .code = .fq5, .rvals = 96, .rw = 15, .q_pfx = "d8b098d934648c8a", .w_pfx = "78ee382dc2ea580c", .w0 = 0x3F19840F },
++};
++
++test "FITQ 2.0 packedrow: all 15 codes + short/multi-piece rings match spec vectors and refuse bad pads" {
++    const scale_f16: u16 = 0x3555;
++    var wbuf: [48 * 4]u8 = undefined;
++    var qbuf: [256]u8 = undefined;
++    var fbuf: [256]f32 = undefined;
++    var bbuf: [256]u16 = undefined;
++    var le: [256 * 4]u8 = undefined;
++
++    for (row_vectors) |v| {
++        try t.expectEqual(v.rw, codes.rowWords(v.code, v.rvals));
++        const nb = detRingBytes(v.code, v.rvals, &wbuf);
++        try t.expectEqual(v.rw * 4, nb);
++        try t.expect(codes.checkRingPadBits(v.code, wbuf[0..nb], v.rvals));
++        try t.expect(codes.checkRowPadBits(v.code, wbuf[0..nb], v.rvals));
++
++        codes.decodeRing(v.code, wbuf[0..nb], qbuf[0..v.rvals]);
++        try t.expectEqualStrings(v.q_pfx, shaHex(&.{qbuf[0..v.rvals]})[0..16]);
++
++        const unit = v.code.spec().unit32();
++        codes.decodePackedRow(v.code, wbuf[0..nb], scale_f16, unit, fbuf[0..v.rvals]);
++        codes.decodePackedRow(v.code, wbuf[0..nb], scale_f16, unit, bbuf[0..v.rvals]);
++        for (fbuf[0..v.rvals], bbuf[0..v.rvals], 0..) |fv, bv, i| {
++            std.mem.writeInt(u32, le[4 * i ..][0..4], @bitCast(fv), .little);
++            try t.expectEqual(codes.f32ToBf16(fv), bv);
++        }
++        try t.expectEqual(v.w0, @as(u32, @bitCast(fbuf[0])));
++        try t.expectEqualStrings(v.w_pfx, shaHex(&.{le[0 .. v.rvals * 4]})[0..16]);
++    }
++
++    // Multi-piece row (d = 256 + 96 = 352) for fq2p5: full piece + non-aligned tail ring.
++    var multi_w: [(20 + 8) * 4]u8 = undefined;
++    const n0 = detRingBytes(.fq2p5, 256, multi_w[0..80]);
++    const n1 = detRingBytes(.fq2p5, 96, multi_w[80..112]);
++    try t.expectEqual(@as(usize, 80), n0);
++    try t.expectEqual(@as(usize, 32), n1);
++    try t.expectEqual(@as(usize, 28), codes.rowWords(.fq2p5, 352));
++    try t.expect(codes.checkRowPadBits(.fq2p5, &multi_w, 352));
++    var mf: [352]f32 = undefined;
++    var mb: [352]u16 = undefined;
++    codes.decodePackedRow(.fq2p5, &multi_w, scale_f16, codes.Code.fq2p5.spec().unit32(), &mf);
++    codes.decodePackedRow(.fq2p5, &multi_w, scale_f16, codes.Code.fq2p5.spec().unit32(), &mb);
++    try t.expectEqual(@as(u32, 0xBF160448), @as(u32, @bitCast(mf[0])));
++    try t.expectEqual(@as(u32, 0x3CB1CC30), @as(u32, @bitCast(mf[256])));
++    for (mf, mb) |fv, bv| try t.expectEqual(codes.f32ToBf16(fv), bv);
++
++    // Planted RED control: 1-bit flip in tail changes decoded output; non-zero pad bit fails checkRowPadBits.
++    var bad_multi = multi_w;
++    bad_multi[80] ^= 1;
++    var mf_bad: [352]f32 = undefined;
++    codes.decodePackedRow(.fq2p5, &bad_multi, scale_f16, codes.Code.fq2p5.spec().unit32(), &mf_bad);
++    try t.expect(!std.mem.eql(f32, mf[256..], mf_bad[256..]));
++    var bad_pad = multi_w;
++    bad_pad[112 - 4] |= 1;
++    try t.expect(!codes.checkRowPadBits(.fq2p5, &bad_pad, 352));
++
++    // Planted RED controls matching check_spec_20.py: V=16 width, bad d%32, and coarse pad bits.
++    var z: [24 * 4]u8 = @splat(0);
++    try t.expect(!codes.checkRingPadBits(.fq0p5, &z, 32));
++    try t.expect(!codes.checkRingPadBits(.fq0p5, &z, 96));
++    try t.expect(!codes.checkRingPadBits(.fq5, &z, 112));
++    try t.expect(!codes.checkRowPadBits(.fq0p5, &z, 32));
++    var b_q2p5: [8 * 4]u8 = @splat(0);
++    b_q2p5[7 * 4] = 1;
++    try t.expect(!codes.checkRingPadBits(.fq2p5, &b_q2p5, 96));
++    var b_q1p75: [6 * 4]u8 = @splat(0);
++    b_q1p75[5 * 4] = 1;
++    try t.expect(!codes.checkRingPadBits(.fq1p75, &b_q1p75, 96));
++}
++
++const StPart = struct { st_name: []const u8, dtype: []const u8, shape: []const usize, data: []const u8 };
++
++fn buildShard(a: std.mem.Allocator, parts: []const StPart) !struct { bytes: []u8, data_offset: u64, sha_hex: [64]u8 } {
++    var hdr: std.ArrayList(u8) = .empty;
++    try hdr.append(a, '{');
++    var off: usize = 0;
++    for (parts, 0..) |p, i| {
++        if (i > 0) try hdr.append(a, ',');
++        try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ p.st_name, p.dtype });
++        for (p.shape, 0..) |d, di| {
++            if (di > 0) try hdr.append(a, ',');
++            try hdr.print(a, "{d}", .{d});
++        }
++        try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ off, off + p.data.len });
++        off += p.data.len;
++    }
++    try hdr.append(a, '}');
++    const pad_total = std.mem.alignForward(usize, 8 + hdr.items.len, 256);
++    const out = try a.alloc(u8, pad_total + off);
++    std.mem.writeInt(u64, out[0..8], pad_total - 8, .little);
++    @memcpy(out[8..][0..hdr.items.len], hdr.items);
++    @memset(out[8 + hdr.items.len .. pad_total], ' ');
++    var cur = pad_total;
++    for (parts) |p| {
++        @memcpy(out[cur..][0..p.data.len], p.data);
++        cur += p.data.len;
++    }
++    return .{ .bytes = out, .data_offset = pad_total, .sha_hex = shaHex(&.{out}) };
++}
++
++const zeros64 = "0000000000000000000000000000000000000000000000000000000000000000";
++
++fn signManifest(a: std.mem.Allocator, unsigned: []const u8) ![]u8 {
++    const hex = shaHex(&.{unsigned});
++    const needle = "\"signature\":\"" ++ zeros64 ++ "\"";
++    const at = std.mem.indexOf(u8, unsigned, needle) orelse return error.TestUnexpectedResult;
++    const out = try a.dupe(u8, unsigned);
++    @memcpy(out[at + "\"signature\":\"".len ..][0..64], &hex);
++    return out;
++}
++
++const RowContainerOpts = struct {
++    a8_json: ?[]const u8 = null,
++    i8_scale_override: ?u16 = null,
++    pr_scale_override: ?u16 = null,
++    pr_code: []const u8 = "fq2p5",
++    pr_width: usize = 352,
++    pr_bad_pad: bool = false,
++};
++
++fn writeRowContainer(a: std.mem.Allocator, io: std.Io, tmp: std.testing.TmpDir, sub: []const u8, opt: RowContainerOpts) ![]const u8 {
++    try tmp.dir.createDirPath(io, sub);
++    var d = try tmp.dir.openDir(io, sub, .{});
++    defer d.close(io);
++    try d.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"test_rows\",\"quantization_config\":{\"manifest\":\"fitq_manifest.json\",\"quant_method\":\"fitq\",\"tile_order\":\"input_major\",\"version\":\"2.0\"}}" });
++    try d.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"version\":\"1.0\"}" });
++
++    // int8row [2, 8]
++    var i8_scales: [4]u8 = undefined;
++    std.mem.writeInt(u16, i8_scales[0..2], opt.i8_scale_override orelse 0x3C00, .little);
++    std.mem.writeInt(u16, i8_scales[2..4], 0x3800, .little);
++    var i8_u8: [16]u8 = undefined;
++    for (&i8_u8, 0..) |*b, i| b.* = @intCast(120 + i);
++
++    // packedrow [2, pr_width]
++    const pr_parsed = codes.Code.parse(opt.pr_code);
++    const rw: usize = if (pr_parsed) |pc| (if (opt.pr_width % pc.spec().V == 0) codes.rowWords(pc, opt.pr_width) else 8) else 48;
++    const rb = rw * 4;
++    const pr_streams = try a.alloc(u8, 2 * rb);
++    @memset(pr_streams, 0);
++    if (pr_parsed) |pc| if (opt.pr_width == 352 and pc == .fq2p5) {
++        for (0..2) |row| {
++            _ = detRingBytes(.fq2p5, 256, pr_streams[row * rb ..][0..80]);
++            _ = detRingBytes(.fq2p5, 96, pr_streams[row * rb + 80 ..][0..32]);
++        }
++        if (opt.pr_bad_pad) pr_streams[rb + rb - 4] |= 1;
++    };
++    var pr_scales: [4]u8 = undefined;
++    std.mem.writeInt(u16, pr_scales[0..2], opt.pr_scale_override orelse 0x3555, .little);
++    std.mem.writeInt(u16, pr_scales[2..4], 0x3C00, .little);
++
++    // packedrow2 [1, 256] fq6 (matches DeepSeek-V4.1 Engram shape [R, 256] -> [R, 48])
++    var fq6_row: [48 * 4]u8 = undefined;
++    _ = detRingBytes(.fq6, 256, &fq6_row);
++    var fq6_sc: [2]u8 = undefined;
++    std.mem.writeInt(u16, &fq6_sc, 0x3555, .little);
++
++    const parts = [_]StPart{
++        .{ .st_name = "a.embed.scales", .dtype = "F16", .shape = &.{2}, .data = &i8_scales },
++        .{ .st_name = "a.embed.q", .dtype = "U8", .shape = &.{ 2, 8 }, .data = &i8_u8 },
++        .{ .st_name = "b.engram.scales", .dtype = "F16", .shape = &.{1}, .data = &fq6_sc },
++        .{ .st_name = "b.engram.streams", .dtype = "U32", .shape = &.{ 1, 48 }, .data = &fq6_row },
++        .{ .st_name = "c.tail.scales", .dtype = "F16", .shape = &.{2}, .data = &pr_scales },
++        .{ .st_name = "c.tail.streams", .dtype = "U32", .shape = &.{ 2, rw }, .data = pr_streams },
++    };
++    const sh = try buildShard(a, &parts);
++    try d.writeFile(io, .{ .sub_path = "model.safetensors", .data = sh.bytes });
++
++    const h_i8 = shaHex(&.{ &i8_scales, &i8_u8 });
++    const h_fq6 = shaHex(&.{ &fq6_sc, &fq6_row });
++    const h_pr = shaHex(&.{ &pr_scales, pr_streams });
++    const tsha = try std.fmt.allocPrint(a, "{{\"a.embed\":\"{s}\",\"b.engram\":\"{s}\",\"c.tail\":\"{s}\"}}", .{ h_i8, h_fq6, h_pr });
++
++    const u_fq6: f32 = codes.Code.fq6.spec().unit32();
++    const u_pr: f32 = if (pr_parsed) |pc| pc.spec().unit32() else codes.Code.fq6.spec().unit32();
++    const u_pr_hex = try std.fmt.allocPrint(a, "{x:0>8}", .{@as(u32, @bitCast(u_pr))});
++    const u_fq6_hex = try std.fmt.allocPrint(a, "{x:0>8}", .{@as(u32, @bitCast(u_fq6))});
++    const tensors = try std.fmt.allocPrint(
++        a,
++        "{{\"a.embed\":{{\"kind\":\"int8row\",\"layer\":-1,\"parts\":{{\"scale\":\"a.embed.scales\",\"u8\":\"a.embed.q\"}},\"role\":\"embedding\",\"shape\":[2,8],\"shard\":0}},\"b.engram\":{{\"code\":\"fq6\",\"effort\":\"1x\",\"kind\":\"packedrow\",\"layer\":1,\"parts\":{{\"scale\":\"b.engram.scales\",\"streams\":\"b.engram.streams\"}},\"role\":\"table\",\"shape\":[1,256],\"shard\":0,\"unit\":{d}}},\"c.tail\":{{\"code\":\"{s}\",\"effort\":\"1x\",\"kind\":\"packedrow\",\"layer\":2,\"parts\":{{\"scale\":\"c.tail.scales\",\"streams\":\"c.tail.streams\"}},\"role\":\"table\",\"shape\":[2,{d}],\"shard\":0,\"unit\":{d}}}}}",
++        .{ @as(f64, u_fq6), opt.pr_code, opt.pr_width, @as(f64, u_pr) },
++    );
++    const logical = try std.fmt.allocPrint(
++        a,
++        "{{\"tensor_sha256\":{s},\"tensors\":{{\"a.embed\":{{\"kind\":\"int8row\",\"layer\":-1,\"role\":\"embedding\",\"shape\":[2,8]}},\"b.engram\":{{\"code\":\"fq6\",\"effort\":\"1x\",\"kind\":\"packedrow\",\"layer\":1,\"role\":\"table\",\"shape\":[1,256],\"unit\":\"{s}\"}},\"c.tail\":{{\"code\":\"{s}\",\"effort\":\"1x\",\"kind\":\"packedrow\",\"layer\":2,\"role\":\"table\",\"shape\":[2,{d}],\"unit\":\"{s}\"}}}}}}",
++        .{ tsha, u_fq6_hex, opt.pr_code, opt.pr_width, u_pr_hex },
++    );
++    const whex = shaHex(&.{logical});
++    const a8_field = if (opt.a8_json) |v| try std.fmt.allocPrint(a, "\"a8_block_size\":{s},", .{v}) else "";
++    const unsigned = try std.fmt.allocPrint(
++        a,
++        "{{\"format\":\"FITQ\",\"meta\":{{{s}\"names\":{{\"embedding\":\"a.embed\",\"experts\":\"x\",\"head\":\"h\",\"layers\":\"l\"}},\"partial\":null,\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"model.safetensors\",\"group\":\"tables\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{s},\"tile_order\":\"input_major\",\"version\":2}}",
++        .{ a8_field, sh.bytes.len, sh.data_offset, sh.sha_hex, zeros64, tsha, whex, tensors },
++    );
++    try d.writeFile(io, .{ .sub_path = fitq2.manifest_filename, .data = try signManifest(a, unsigned) });
++    return d.realPathFileAlloc(io, ".", a);
++}
++
++test "FITQ 2.0 container: int8row, packedrow, meta.a8_block_size round-trip and refusal controls" {
++    const io = t.io;
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    var why: fitq.Why = .{};
++
++    // Default (omitted -> 128), explicit 64, and explicit null (whole-row).
++    const cases = [_]struct { sub: []const u8, json: ?[]const u8, want: ?usize }{
++        .{ .sub = "a8_def", .json = null, .want = 128 },
++        .{ .sub = "a8_64", .json = "64", .want = 64 },
++        .{ .sub = "a8_null", .json = "null", .want = null },
++    };
++    for (cases) |cs| {
++        const dir = try writeRowContainer(a, io, tmp, cs.sub, .{ .a8_json = cs.json });
++        var hdr = try fitq2.readHeader(t.allocator, io, dir, &why);
++        defer hdr.deinit();
++        try t.expectEqual(cs.want, hdr.head.a8_block_size);
++        try t.expectEqual(cs.want, hdr.index().a8_block_size);
++        var c = try fitq2.open(t.allocator, io, dir, .{ .every = true, .why = &why });
++        defer c.close(io);
++        try t.expectEqual(cs.want, c.head.a8_block_size);
++        try t.expectEqual(cs.want, c.index().a8_block_size);
++
++        const r_i8 = c.record("a.embed") orelse return error.TestUnexpectedResult;
++        try t.expectEqual(fitq.Kind.int8row, r_i8.kind);
++        try t.expect(!r_i8.s_row_f32);
++        var pbuf: [3]fitq.PartRef = undefined;
++        const p_i8 = fitq.expectedParts(r_i8, &pbuf).?;
++        try t.expectEqual(@as(usize, 2), p_i8.len);
++        try t.expectEqual(@as(u64, 4), p_i8[0].nbytes);
++        try t.expectEqual(@as(u64, 16), p_i8[1].nbytes);
++
++        const r_engram = c.record("b.engram") orelse return error.TestUnexpectedResult;
++        try t.expectEqual(fitq.Kind.packedrow, r_engram.kind);
++        try t.expectEqual(codes.Code.fq6, r_engram.code2.?);
++        try t.expect(r_engram.isFitq2() and !r_engram.s_row_f32 and !r_engram.input_major);
++        const p_en = fitq.expectedParts(r_engram, &pbuf).?;
++        try t.expectEqual(@as(u64, 2), p_en[0].nbytes);
++        try t.expectEqual(@as(u64, 48 * 4), p_en[1].nbytes);
++
++        // Verify fitq.decode.rows matches codes.decodePackedRow on both packedrow records.
++        var q_dec: [352]u8 = undefined;
++        var w_dec: [352]f32 = undefined;
++        fitq.decode.rows(r_engram, 0, 1, q_dec[0..256], w_dec[0..256]);
++        var w_dir: [256]f32 = undefined;
++        const sc_en = std.mem.readInt(u16, r_engram.parts.scale[0..2], .little);
++        codes.decodePackedRow(.fq6, r_engram.parts.streams, sc_en, r_engram.unit32(), &w_dir);
++        try t.expectEqualSlices(f32, &w_dir, w_dec[0..256]);
++
++        const r_tail = c.record("c.tail") orelse return error.TestUnexpectedResult;
++        fitq.decode.rows(r_tail, 0, 1, &q_dec, &w_dec);
++        var w_tail: [352]f32 = undefined;
++        const sc_t = std.mem.readInt(u16, r_tail.parts.scale[0..2], .little);
++        codes.decodePackedRow(.fq2p5, r_tail.parts.streams[0 .. 28 * 4], sc_t, r_tail.unit32(), &w_tail);
++        try t.expectEqualSlices(f32, &w_tail, &w_dec);
++
++        var info = (try fitq.folder.detectModel(t.allocator, io, dir, .{ .mode = .full, .why = &why })).?;
++        defer info.deinit();
++        try t.expectEqual(@as(usize, 3), info.record_count);
++    }
++
++    // Planted RED controls: malformed meta.a8_block_size.
++    for ([_][]const u8{ "0", "8", "48", "-16", "\"128\"", "true", "128.5" }, 0..) |bad_a8, idx| {
++        const sub = try std.fmt.allocPrint(a, "bad_a8_{d}", .{idx});
++        const dir = try writeRowContainer(a, io, tmp, sub, .{ .a8_json = bad_a8 });
++        try t.expectError(error.BadFieldType, fitq2.open(t.allocator, io, dir, .{ .why = &why }));
++    }
++
++    // Planted RED controls: non-finite/zero FP16 scales on int8row and packedrow.
++    for ([_]u16{ 0x0000, 0x8000, 0x7C00, 0x7E00 }, 0..) |bad_h, idx| {
++        const sub1 = try std.fmt.allocPrint(a, "bad_i8s_{d}", .{idx});
++        const d1 = try writeRowContainer(a, io, tmp, sub1, .{ .i8_scale_override = bad_h });
++        try t.expectError(error.BadRowScale, fitq2.open(t.allocator, io, d1, .{ .why = &why }));
++        const sub2 = try std.fmt.allocPrint(a, "bad_prs_{d}", .{idx});
++        const d2 = try writeRowContainer(a, io, tmp, sub2, .{ .pr_scale_override = bad_h });
++        try t.expectError(error.BadRowScale, fitq2.open(t.allocator, io, d2, .{ .why = &why }));
++    }
++
++    // Planted RED controls: packedrow non-zero pad bit, invalid width, V=16 width, and illegal v1 code.
++    const d_pad = try writeRowContainer(a, io, tmp, "pr_pad", .{ .pr_bad_pad = true });
++    try t.expectError(error.BadPadBits, fitq2.open(t.allocator, io, d_pad, .{ .why = &why }));
++    const d_w48 = try writeRowContainer(a, io, tmp, "pr_w48", .{ .pr_width = 48 });
++    try t.expectError(error.BadShape, fitq2.open(t.allocator, io, d_w48, .{ .why = &why }));
++    const d_v16 = try writeRowContainer(a, io, tmp, "pr_v16", .{ .pr_code = "fq0p5", .pr_width = 32 });
++    try t.expectError(error.BadShape, fitq2.open(t.allocator, io, d_v16, .{ .why = &why }));
++    const d_v1 = try writeRowContainer(a, io, tmp, "pr_v1", .{ .pr_code = "t6", .pr_width = 256 });
++    try t.expectError(error.BadCode, fitq2.open(t.allocator, io, d_v1, .{ .why = &why }));
++}
++
++test "FITQ 2.0 A8: exact RNE ties-to-even, 1e-8 floor, block-64/whole, NaN/Inf, and factored-centre dot" {
++    // 1. Exact match against check_spec_20.py 256-float A8 tie/spike/zero-floor vector.
++    var x: [256]f32 = @splat(0.0);
++    x[0] = 127.0;
++    x[1] = 0.5;
++    x[2] = 1.5;
++    x[3] = 2.5;
++    x[4] = -0.5;
++    x[5] = -1.5;
++    x[6] = -2.5;
++    x[7] = -127.0;
++    for (8..128) |i| x[i] = @floatCast(@sin(@as(f64, @floatFromInt(i)) * 1.3) * 37.25);
++
++    var a_out: [256]i8 = undefined;
++    var sc_out: [4]f32 = undefined;
++    var sa_out: [4]i32 = undefined;
++    const sum128 = codes.quantizeA8Block128(&x, 128, &a_out, sc_out[0..2], sa_out[0..2]);
++    try t.expectEqual(@as(usize, 128), sum128.block_size);
++    try t.expectEqual(@as(usize, 2), sum128.n_blocks);
++    try t.expectEqualSlices(i8, &[_]i8{ 127, 0, 2, 2, 0, -2, -2, -127 }, a_out[0..8]);
++    try t.expectEqualStrings("960d07e7d9fd5b8eb5143b2dfc6fec6607c00c68bd3a5463123d8d2d3753b1c4", &shaHex(&.{std.mem.sliceAsBytes(&a_out)}));
++    try t.expectEqual(@as(u32, 0x3F800000), @as(u32, @bitCast(sc_out[0])));
++    try t.expectEqual(@as(u32, 0x2EAD26C5), @as(u32, @bitCast(sc_out[1])));
++    try t.expectEqual(@as(i32, -4), sa_out[0]);
++    try t.expectEqual(@as(i32, 0), sa_out[1]);
++    try t.expectEqual(@as(u32, 0xC0800000), @as(u32, @bitCast(sum128.xwsum)));
++
++    // 2. Block-64, auto-clamped K=192 with block_size=128 -> 64, and whole-row (null).
++    const sum64 = codes.quantizeA8Block128(&x, 64, &a_out, &sc_out, &sa_out);
++    try t.expectEqual(@as(usize, 64), sum64.block_size);
++    try t.expectEqual(@as(usize, 4), sum64.n_blocks);
++    try t.expectEqual(@as(u32, 0x2EAD26C5), @as(u32, @bitCast(sc_out[2])));
++    try t.expectEqual(@as(u32, 0x2EAD26C5), @as(u32, @bitCast(sc_out[3])));
++
++    const sum192 = codes.quantizeA8Block128(x[0..192], 128, a_out[0..192], sc_out[0..3], sa_out[0..3]);
++    try t.expectEqual(@as(usize, 64), sum192.block_size);
++    try t.expectEqual(@as(usize, 3), sum192.n_blocks);
++
++    const sum_all = codes.quantizeA8Block128(&x, null, &a_out, sc_out[0..1], sa_out[0..1]);
++    try t.expectEqual(@as(usize, 256), sum_all.block_size);
++    try t.expectEqual(@as(usize, 1), sum_all.n_blocks);
++    try t.expectEqual(@as(u32, 0x3F800000), @as(u32, @bitCast(sc_out[0])));
++
++    // 3. Signed-i8 factored-centre dot equivalence across all 15 codes + planted dropped-centre control.
++    const s_dot = codes.quantizeA8Block128(&x, 128, &a_out, sc_out[0..2], sa_out[0..2]);
++    var wbuf: [48 * 4]u8 = undefined;
++    var q: [256]u8 = undefined;
++    for (std.enums.values(codes.Code)) |c| {
++        const nb = detRingBytes(c, 256, &wbuf);
++        codes.decodeRing(c, wbuf[0..nb], &q);
++        const sp = c.spec();
++        const needs_xor = sp.centre() >= 64.0;
++        var direct: f64 = 0.0;
++        var dot_u: f64 = 0.0;
++        var dot_s: f64 = 0.0;
++        for (0..2) |bi| {
++            var acc_u: i64 = 0;
++            var acc_s: i64 = 0;
++            for (0..128) |j| {
++                const idx = bi * 128 + j;
++                const av: i64 = a_out[idx];
++                acc_u += @as(i64, q[idx]) * av;
++                const qs8: i8 = if (needs_xor) @bitCast(q[idx] ^ 0x80) else @intCast(q[idx]);
++                acc_s += @as(i64, qs8) * av;
++                direct += (@as(f64, @floatFromInt(q[idx])) - sp.centre()) * @as(f64, @floatFromInt(av)) * sc_out[bi];
++            }
++            dot_u += @as(f64, @floatFromInt(acc_u)) * sc_out[bi];
++            dot_s += @as(f64, @floatFromInt(acc_s)) * sc_out[bi];
++        }
++        const fact_u = dot_u - sp.centre() * s_dot.xwsum;
++        const fact_s = dot_s - (sp.centre() - (if (needs_xor) @as(f64, 128.0) else 0.0)) * s_dot.xwsum;
++        try t.expectApproxEqAbs(direct, fact_u, 1e-4);
++        try t.expectApproxEqAbs(direct, fact_s, 1e-4);
++        // Planted RED control: dropping the centre * xwsum term MUST diverge when xwsum != 0.
++        try t.expect(@abs(dot_u - direct) > 1.0);
++    }
++
++    // 4. NaN and +/-Inf propagation without panic.
++    var x_nan = x;
++    x_nan[17] = std.math.nan(f32);
++    const s_nan = codes.quantizeA8Block128(&x_nan, 128, &a_out, sc_out[0..2], sa_out[0..2]);
++    try t.expect(std.math.isNan(sc_out[0]) and std.math.isNan(s_nan.xwsum));
++    try t.expect(std.mem.allEqual(i8, a_out[0..128], 0));
++
++    var x_inf: [128]f32 = @splat(1.0);
++    x_inf[5] = std.math.inf(f32);
++    const s_inf = codes.quantizeA8Block128(&x_inf, 128, a_out[0..128], sc_out[0..1], sa_out[0..1]);
++    try t.expect(std.math.isPositiveInf(sc_out[0]) and std.math.isPositiveInf(s_inf.xwsum));
++    try t.expectEqual(@as(i8, 127), a_out[5]);
++    try t.expectEqual(@as(i8, 0), a_out[0]);
++}
+diff --git a/zig/src/core/fitq_check.zig b/zig/src/core/fitq_check.zig
+index 7ee20416d6d2e0edb717c24f52af0a32638fb0bc..69dca5b02aabb541ce706083be321f6ae4ebedc4 100644
+--- a/zig/src/core/fitq_check.zig
++++ b/zig/src/core/fitq_check.zig
+@@ -364,12 +364,11 @@ pub fn expectedParts(r: *const Record, out: *[3]PartRef) ?[]PartRef {
+         },
+         .int8row, .packedrow => {
+             const d: u64 = r.shape[1];
+-            const rd = m(u64, n, d) catch return null;
+             list[0] = .{ .name = "scale", .offset = 0, .nbytes = m(u64, n, 2) catch return null };
+             list[1] = switch (r.kind) {
+-                .int8row => .{ .name = "u8", .offset = 0, .nbytes = rd },
++                .int8row => .{ .name = "u8", .offset = 0, .nbytes = m(u64, n, d) catch return null },
+                 else => blk: {
+-                    const rw: u64 = codes.rowWords(r.code.?, r.shape[1]);
++                    const rw: u64 = if (r.code2) |c2| codes2.rowWords(c2, r.shape[1]) else codes.rowWords(r.code.?, r.shape[1]);
+                     const rb = m(u64, 4, rw) catch return null;
+                     break :blk .{ .name = "streams", .offset = 0, .nbytes = m(u64, n, rb) catch return null };
+                 },
+@@ -534,6 +533,8 @@ pub const Index = struct {
+     records: []const Record,
+     skipped: []const Skipped = &.{},
+     version: u8 = 1,
++    /// Dynamic A8 activation block width (null = whole-row; default 128 for FITQ 2.0).
++    a8_block_size: ?usize = null,
+ 
+     pub fn isFitq2(self: Index) bool {
+         return self.version == 2;
+diff --git a/zig/src/core/fitq_decode.zig b/zig/src/core/fitq_decode.zig
+index 198c83e9073d5f2497a916760fc27d2951e25c8a..388c47a531fb88381b0508de430ec3190a1928cf 100644
+--- a/zig/src/core/fitq_decode.zig
++++ b/zig/src/core/fitq_decode.zig
+@@ -42,7 +42,10 @@ pub fn rows(r: *const Record, lo: usize, hi: usize, q: []u8, w: []f32) void {
+             while (i < hi) : (i += 16) codes.decodeTileRow(c, r.parts.streams[(i / 16) * tile_row ..][0..tile_row], d, q[(i - lo) * d ..][0 .. 16 * d]);
+         },
+         .plain8, .int8row => @memcpy(q[0 .. n * d], r.parts.u8[lo * d ..][0 .. n * d]),
+-        .packedrow => {
++        .packedrow => if (r.code2) |c2| {
++            const rb = 4 * codes2.rowWords(c2, d);
++            for (0..n) |i| codes2.decodePackedRowQ(c2, r.parts.streams[(lo + i) * rb ..][0..rb], q[i * d ..][0..d]);
++        } else {
+             const rb = 4 * codes.rowWords(r.code.?, d);
+             for (0..n) |i| codes.decodeTableRow(r.code.?, r.parts.streams[(lo + i) * rb ..][0..rb], q[i * d ..][0..d]);
+         },
+diff --git a/zig/src/core/root.zig b/zig/src/core/root.zig
+index 6fa906668735d56119f26e380465bd7e8d7a2ad9..147be78b4a14dde02228ae970a5c282fc55612a0 100644
+--- a/zig/src/core/root.zig
++++ b/zig/src/core/root.zig
+@@ -37,6 +37,7 @@ pub const gguf = @import("gguf.zig");
+ pub const gguf_forward = @import("gguf_forward.zig");
+ pub const agent_hibernate = @import("agent_hibernate/root.zig");
+ pub const fitq = @import("fitq.zig");
++pub const fitq2 = @import("fitq2.zig");
+ pub const utq = @import("utq/utq.zig");
+ pub const npy = @import("npy.zig");
+ pub const exl3_format = @import("exl3_format.zig");

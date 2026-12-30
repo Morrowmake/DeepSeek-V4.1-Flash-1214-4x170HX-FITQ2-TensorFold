@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Wed, 30 Dec 2026 09:30:00 +1100
+Subject: [PATCH] Add opt-in direct on-GPU Gumbel-Max full-vocabulary sampling
+
+When TF_DSV41_GUMBEL_DIRECT=1 is agreed across all ranks and the on-GPU
+Gumbel-Max proposal kernel produces a valid finite choice, accept the
+device choice directly and only fall back to whole-row host gathering
+for exceptional or invalid rows. Unset (default) preserves the existing
+shadow-verification path unchanged.
+---
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 7bffe6ee..2260efdc 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -472,6 +472,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_GRAPH_MARKS` | tool, test | logs |
+ | `TF_DSV41_GRAPH_ROWS_MAX` | tool, test | other |
+ | `TF_DSV41_GREEDY_GPU` | tool, test | other |
++| `TF_DSV41_GUMBEL_DIRECT` | tool, test | other |
+ | `TF_DSV41_HEAD_FP8` | tool, test | other |
+ | `TF_DSV41_HYBRID_CONTAINS` | tool, test | other |
+ | `TF_DSV41_HYBRID_MAX_ROWS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 16fd80b0..3f1b0df9 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -441,6 +441,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_SLIDE_POCKET_DUMP` | A directory path without control characters, used as given; each lesson's read rows are written there for offline study. Unset or blank writes none |
+ | `TF_SLIDE_FORGET_FAIL` | Whole u32 fact index, zero off; only checked in a slide-test-hooks build |
+ | `TF_DSV41_COPY_DRAFTER` | DeepSeek-V4.1 on CUDA: exactly `0` or `1`; enables the lookup planner (regardless of `TF_DSV41_LOOKUP_PLAN`) with continuation-ranked band matching, adaptive doubling (`8 -> 15`), and expected-yield gating; refused when `TF_DSV41_LOOKUP` is blank or off; default off |
++| `TF_DSV41_GUMBEL_DIRECT` | DeepSeek-V4.1 on CUDA: exactly `0` or `1`; `1` accepts valid on-GPU Gumbel-Max proposals directly for full-vocabulary sampling (`top_k=0`, `top_p=1`, `min_p=0`) and falls back to full-row host resolution only for exceptional rows; default `0` keeps full host verification |
+ | `TF_QWEN35_CPU_THREADS` | Whole count 1 through 255 of CPU worker threads beside the engine thread; unset: the logical CPUs less one. The three `TF_QWEN35_CPU_*` settings are checked only by the `zig build native-cpu` binary |
+ | `TF_QWEN35_CPU_WINDOWS` | `0` or `1`; `1` admits verify windows of up to 16 rows on the CPU engine once its exactness check passes |
+ | `TF_QWEN35_CPU_TRACE` | `0` or `1`; `1` prints each one-token draw's top two logits and their margin on stderr |
+diff --git a/docs/profiles.md b/docs/profiles.md
+index 40decb35..9c8e2bdb 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -255,7 +255,7 @@ that each setting changed a reply. Each stable fallback is null. The release bac
+ | --- | --- |
+ | `arithmetic` | `TF_DSV41_NUCLEUS`, `TF_DSV41_CONTEXT`, `TF_DSV41_ROWS_CAP`, `TF_DSV41_POOL_TOKENS`, `TF_DSV41_KV_SPLIT`, `TF_DSV41_KV_SPLIT_UNION_MIB` |
+ | `debug` | `TF_DSV41_LAYERS`, `TF_DSV41_NEEDS_POOL` |
+-| `experimental` | `TF_DSV41_EXPERT_TOPP`, `TF_DSV41_OWN_PREFILL`, `TF_DSV41_PREFILL_PIECES`, `TF_DSV41_SLOTS`, `TF_DSV41_MHC_DEFER`, `TF_DSV41_DRAFTS`, `TF_DSV41_SAMPLING`, `TF_DSV41_IMAGES`, `TF_DSV41_BIAS_VL`, `TF_DSV41_ENGRAM_DIR`, `TF_DSV41_SCHEMA_PROMPT`, `TF_DSV41_TOOL_GRAMMAR`, `TF_DSV41_COPY_DRAFTER` |
++| `experimental` | `TF_DSV41_EXPERT_TOPP`, `TF_DSV41_OWN_PREFILL`, `TF_DSV41_PREFILL_PIECES`, `TF_DSV41_SLOTS`, `TF_DSV41_MHC_DEFER`, `TF_DSV41_DRAFTS`, `TF_DSV41_SAMPLING`, `TF_DSV41_GUMBEL_DIRECT`, `TF_DSV41_IMAGES`, `TF_DSV41_BIAS_VL`, `TF_DSV41_ENGRAM_DIR`, `TF_DSV41_SCHEMA_PROMPT`, `TF_DSV41_TOOL_GRAMMAR`, `TF_DSV41_COPY_DRAFTER` |
+ 
+ The DeepSeek-V4.1 Metal server also reads `TF_DSV41_PREFILL_PIECES`: there `1` runs a prompt in steps between the
+ other streams' rounds ([environment](environment.md)); `stable` leaves it absent, so prompts run in steps when more
+diff --git a/zig/src/core/profile.zig b/zig/src/core/profile.zig
+index a24d1817..43cc2a5d 100644
+--- a/zig/src/core/profile.zig
++++ b/zig/src/core/profile.zig
+@@ -116,6 +116,7 @@ pub const Switch = enum {
+     TF_DSV41_MHC_DEFER,
+     TF_DSV41_DRAFTS,
+     TF_DSV41_SAMPLING,
++    TF_DSV41_GUMBEL_DIRECT,
+     TF_DSV41_IMAGES,
+     TF_DSV41_BIAS_VL,
+     TF_DSV41_ENGRAM_DIR,
+@@ -326,6 +327,7 @@ pub const entries = [_]Entry{
+     .{ .id = .TF_DSV41_MHC_DEFER, .families = &.{"deepseek_v41"}, .class = .experimental, .syntax = .present, .effect = "Deferred mHC coefficient launches", .evidence = "#2370" },
+     .{ .id = .TF_DSV41_DRAFTS, .families = &.{"deepseek_v41"}, .class = .experimental, .syntax = .present, .effect = "DSpark drafting policy", .evidence = "#2370" },
+     .{ .id = .TF_DSV41_SAMPLING, .families = &.{"deepseek_v41"}, .class = .experimental, .syntax = .present, .effect = "Device sampler", .evidence = "#2370" },
++    .{ .id = .TF_DSV41_GUMBEL_DIRECT, .families = &.{"deepseek_v41"}, .class = .experimental, .syntax = .present, .effect = "Direct on-GPU Gumbel-Max picks for full-vocabulary sampling", .evidence = "Default off; device contract and host reference fallback on exceptional rows" },
+     .{ .id = .TF_DSV41_IMAGES, .families = &.{"deepseek_v41"}, .class = .experimental, .syntax = .present, .effect = "Native image segments in the AOT plan", .evidence = "#2370" },
+     .{ .id = .TF_DSV41_BIAS_VL, .families = &.{"deepseek_v41"}, .class = .experimental, .syntax = .present, .effect = "Vision-bias calls in the AOT plan", .evidence = "#2370" },
+     .{ .id = .TF_DSV41_ENGRAM_DIR, .families = &.{"deepseek_v41"}, .class = .experimental, .syntax = .present, .redact = true, .effect = "Real Engram rows instead of synthetic rows", .evidence = "#2370" },
+diff --git a/zig/src/core/profile_test.zig b/zig/src/core/profile_test.zig
+index a1b3466c..46aa9fb6 100644
+--- a/zig/src/core/profile_test.zig
++++ b/zig/src/core/profile_test.zig
+@@ -248,6 +248,7 @@ test "stable profile: every DeepSeek audit group has independent scoped metadata
+         .{ .id = .TF_DSV41_MHC_DEFER, .class = .experimental },
+         .{ .id = .TF_DSV41_DRAFTS, .class = .experimental },
+         .{ .id = .TF_DSV41_SAMPLING, .class = .experimental },
++        .{ .id = .TF_DSV41_GUMBEL_DIRECT, .class = .experimental, .evidence = "Default off; device contract and host reference fallback on exceptional rows" },
+         .{ .id = .TF_DSV41_IMAGES, .class = .experimental },
+         .{ .id = .TF_DSV41_BIAS_VL, .class = .experimental },
+         .{ .id = .TF_DSV41_ENGRAM_DIR, .class = .experimental },
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index f9885c77..cd146abc 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -144,6 +144,7 @@ test "DeepSeek strict env: actual flag readers keep defaults, zero, one and name
+         .{ .name = "TF_DSV41_PREFILL_PIECES", .default = false, .read = model.Model.piecesEnv },
+         .{ .name = "TF_DSV41_SLOT_DRAFTS", .default = false, .read = @import("dspark_rows.zig").enabled },
+         .{ .name = "TF_DSV41_SAMPLING", .default = false, .read = @import("sampling_gpu.zig").enabled },
++        .{ .name = "TF_DSV41_GUMBEL_DIRECT", .default = false, .read = @import("sampling_proposal.zig").directEnv },
+         .{ .name = "TF_DSV41_FORMS_INPLACE", .default = false, .read = @import("forms_inplace.zig").enabled },
+         .{ .name = "TF_DSV41_EX_STACKS", .default = false, .read = @import("ex_stacks.zig").enabled },
+         .{ .name = "TF_DSV41_STREAM_LAZY", .default = false, .read = @import("longpf.zig").lazyEnv },
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index a0a70fe2..312d67e9 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -52,8 +52,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_DS_NON_BOS_GUARD") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 109, 55, 35, 56 }, counts);
+-    for ([_][]const u8{ "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
++    try t.expectEqual([4]usize{ 110, 55, 35, 56 }, counts);
++    for ([_][]const u8{ "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
+         try t.expectEqual(e.Kind.flag, e.rule(name).kind);
+         try check(name, "1", true);
+         try check(name, "2", false);
+diff --git a/zig/src/families/deepseek_v41/sampling_proposal.zig b/zig/src/families/deepseek_v41/sampling_proposal.zig
+index 00217f37..20b18182 100644
+--- a/zig/src/families/deepseek_v41/sampling_proposal.zig
++++ b/zig/src/families/deepseek_v41/sampling_proposal.zig
+@@ -2,6 +2,11 @@
+ const std = @import("std");
+ const Sampling = @import("dsv41_serve").sampling.Sampling;
+ 
++/// TF_DSV41_GUMBEL_DIRECT=1: accept valid on-GPU Gumbel-Max picks directly; unset keeps full host verification.
++pub fn directEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_GUMBEL_DIRECT", false);
++}
++
+ pub fn key(value: f32, id: u32) u64 {
+     const bits: u32 = @bitCast(value + 0.0);
+     const mono = if (bits & 0x8000_0000 == 0) bits | 0x8000_0000 else ~bits;
+@@ -20,13 +25,14 @@ pub fn better(score: f64, order: u64, best_score: f64, best_order: u64) bool {
+ pub fn choose(p: anytype, dev: anytype, lg: u64, n: usize, requested: Sampling, positions: ?[]const u64, out: []u32) !void {
+     const vt = dev.vtable;
+     const world = p.comm.world();
++    const direct_req = try directEnv();
+     const words = n + 2;
+     const send = try vt.scratch(dev.ptr, 4, 8 * words);
+     const recv = try vt.scratch(dev.ptr, 5, 8 * world * words);
+     const host = try p.hostBytes(8 * world * words);
+     const meta: []u64 = @alignCast(std.mem.bytesAsSlice(u64, host));
+     @memset(meta, 0);
+-    meta[0] = @intFromBool(vt.gumbel != null);
++    meta[0] = @as(u64, @intFromBool(vt.gumbel != null)) | (@as(u64, @intFromBool(direct_req)) << 1);
+     if (p.comm.rank() == 0) {
+         meta[1] = requested.seed;
+         for (0..n) |r| meta[2 + r] = if (positions) |ps| ps[r] else 0;
+@@ -35,7 +41,12 @@ pub fn choose(p: anytype, dev: anytype, lg: u64, n: usize, requested: Sampling,
+     try p.comm.allGather(send, recv, words, .f64, vt.stream(dev.ptr));
+     try vt.download(dev.ptr, recv, host);
+     var common = true;
+-    for (0..world) |rank| common = common and meta[rank * words] == 1;
++    var direct = true;
++    for (0..world) |rank| {
++        const flags = meta[rank * words];
++        common = common and (flags & 1) != 0;
++        direct = direct and (flags & 2) != 0;
++    }
+     var sampling = requested;
+     sampling.seed = meta[1];
+     try p.positions.resize(p.gpa, n);
+@@ -68,10 +79,18 @@ pub fn choose(p: anytype, dev: anytype, lg: u64, n: usize, requested: Sampling,
+         }
+     } else for (p.picks.items) |*pick| pick.* = .full_row;
+     p.full.clearRetainingCapacity();
+-    for (0..n) |r| try p.full.append(p.gpa, @intCast(r));
+-    try p.wholeRows(dev, lg, sampling, p.vocab, p.positions.items, out);
+-    if (common and std.math.isFinite(sampling.temperature)) for (p.picks.items, out[0..n]) |pick, exact| {
+-        p.proposal_checks += 1;
+-        p.proposal_corrections += @intFromBool(pick != .token or pick.token != exact);
+-    };
++    if (direct) {
++        for (0..n) |r| switch (p.picks.items[r]) {
++            .token => |tok| out[r] = tok,
++            .full_row => try p.full.append(p.gpa, @intCast(r)),
++        };
++        if (p.full.items.len > 0) try p.wholeRows(dev, lg, sampling, p.vocab, p.positions.items, out);
++    } else {
++        for (0..n) |r| try p.full.append(p.gpa, @intCast(r));
++        try p.wholeRows(dev, lg, sampling, p.vocab, p.positions.items, out);
++        if (common and std.math.isFinite(sampling.temperature)) for (p.picks.items, out[0..n]) |pick, exact| {
++            p.proposal_checks += 1;
++            p.proposal_corrections += @intFromBool(pick != .token or pick.token != exact);
++        };
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/sampling_proposal_test.zig b/zig/src/families/deepseek_v41/sampling_proposal_test.zig
+index 290c95de..111fb8a2 100644
+--- a/zig/src/families/deepseek_v41/sampling_proposal_test.zig
++++ b/zig/src/families/deepseek_v41/sampling_proposal_test.zig
+@@ -1,11 +1,15 @@
+ //! Full-vocabulary proposals cannot change reference choices or rank collective sequences.
+ const std = @import("std");
++const sys = @import("sys");
++const lanes = @import("lanes");
+ const tp = @import("tp");
+ const pipe = @import("sampling_pipe.zig");
+ const proposal = @import("sampling_proposal.zig");
+ const sampling = @import("dsv41_serve").sampling;
+ const t = std.testing;
+ 
++extern "c" fn log(f64) f64;
++
+ const Mock = struct {
+     host: pipe.HostDevice,
+     calls: usize = 0,
+@@ -129,3 +133,261 @@ test "sampling proposals: nonpositive and NaN temperatures retain the existing s
+     try t.expect(!pipe.sampled(null));
+     try t.expect(pipe.sampled(.{ .seed = 0, .temperature = 1e-300 }));
+ }
++
++const FaultKind = enum { none, zero_key, oob_id, nan_score, inf_score, neg_inf_score };
++
++const DirectMock = struct {
++    host: pipe.HostDevice,
++    calls: usize = 0,
++    vocab: u32,
++    fault_row: ?usize = null,
++    fault_all: bool = false,
++    fault_kind: FaultKind = .none,
++
++    fn device(m: *DirectMock, capable: bool, vt: *pipe.Device.VTable) pipe.Device {
++        var dev = m.host.device();
++        vt.* = dev.vtable.*;
++        vt.gumbel = if (capable) gumbel else null;
++        dev.vtable = vt;
++        return dev;
++    }
++
++    fn gumbel(ptr: *anyopaque, lg: u64, rows: usize, cols: usize, id0: u32, bcast_dev: u64, temp: f64, out: u64) !void {
++        const host: *pipe.HostDevice = @ptrCast(@alignCast(ptr));
++        const m: *DirectMock = @fieldParentPtr("host", host);
++        m.calls += 1;
++        const bcast = @as([*]const u64, @ptrFromInt(bcast_dev))[0 .. rows + 1];
++        const seed = bcast[0];
++        const tt = @max(temp, 1e-6);
++        const words = @as([*]u64, @ptrFromInt(out))[0 .. rows * 2];
++        for (0..rows) |r| {
++            const row = @as([*]const f32, @ptrFromInt(lg + 4 * r * cols))[0..cols];
++            const pos = bcast[1 + r];
++            var best_s = -std.math.inf(f64);
++            var best_k: u64 = 0;
++            var bad = false;
++            for (row, 0..) |v, c| {
++                const id: u32 = id0 + @as(u32, @intCast(c));
++                const u = lanes.sampling.uniform(seed, pos, id);
++                const sc = @as(f64, v) / tt - log(-log(u));
++                bad = bad or !std.math.isFinite(v) or !std.math.isFinite(sc);
++                const k = proposal.key(v, id);
++                if (proposal.better(sc, k, best_s, best_k)) {
++                    best_s = sc;
++                    best_k = k;
++                }
++            }
++            words[2 * r] = @bitCast(best_s);
++            words[2 * r + 1] = if (bad) 0 else best_k;
++            const inject = m.fault_kind != .none and (m.fault_all or (m.fault_row != null and m.fault_row.? == r));
++            if (inject) switch (m.fault_kind) {
++                .none => {},
++                .zero_key => words[2 * r + 1] = 0,
++                .oob_id => words[2 * r + 1] = proposal.key(1, m.vocab),
++                .nan_score => words[2 * r] = @bitCast(std.math.nan(f64)),
++                .inf_score => words[2 * r] = @bitCast(std.math.inf(f64)),
++                .neg_inf_score => words[2 * r] = @bitCast(-std.math.inf(f64)),
++            };
++        }
++    }
++};
++
++const DirectCase = struct {
++    logits: []const f32,
++    expected: []const u32,
++    positions: []const u64,
++    sampling: pipe.Sampling,
++    vocab: u32,
++    world: u32,
++    mask: u32,
++    fault_row: ?usize = null,
++    fault_all: bool = false,
++    fault_kind: FaultKind = .none,
++    calls: [4]usize = @splat(0),
++    whole_rows: [4]usize = @splat(0),
++    checks: [4]usize = @splat(0),
++};
++
++fn directRank(comm: tp.collective.Collective, me: u32, c: *DirectCase) !void {
++    const a = t.allocator;
++    const rows = c.positions.len;
++    const part = try @import("partition.zig").share(c.vocab, me, c.world);
++    const mine = try a.alloc(f32, rows * part.len);
++    defer a.free(mine);
++    for (0..rows) |r| @memcpy(mine[r * part.len ..][0..part.len], c.logits[r * c.vocab + part.lo ..][0..part.len]);
++    var mock: DirectMock = .{
++        .host = .{ .gpa = a },
++        .vocab = c.vocab,
++        .fault_row = c.fault_row,
++        .fault_all = c.fault_all,
++        .fault_kind = c.fault_kind,
++    };
++    defer mock.host.deinit();
++    var vt: pipe.Device.VTable = undefined;
++    const dev = mock.device(c.mask & (@as(u32, 1) << @intCast(me)) != 0, &vt);
++    var p = try pipe.Pipe.initVocab(a, comm, c.vocab, 0);
++    defer p.deinit();
++    const got = try a.alloc(u32, rows);
++    defer a.free(got);
++    var config = c.sampling;
++    if (me != 0) config.seed = 0;
++    for (0..2) |_| {
++        try p.choose(dev, @intFromPtr(mine.ptr), rows, config, if (me == 0) c.positions else null, got);
++        try t.expectEqualSlices(u32, c.expected, got);
++        for (got) |id| try t.expect(id < c.vocab);
++    }
++    c.calls[me] = mock.calls;
++    c.whole_rows[me] = p.whole_rows;
++    c.checks[me] = p.proposal_checks;
++}
++
++fn referenceTokens(a: std.mem.Allocator, logits: []const f32, vocab: u32, positions: []const u64, cfg: pipe.Sampling, out: []u32) !void {
++    var picker = try sampling.Picker.init(a, vocab);
++    defer picker.deinit();
++    const ids = try a.alloc(u32, vocab);
++    defer a.free(ids);
++    for (ids, 0..) |*id, i| id.* = @intCast(i);
++    for (0..positions.len) |r| {
++        out[r] = picker.pick(.{ .values = logits[r * vocab ..][0..vocab], .ids = ids }, positions[r], cfg).token;
++    }
++}
++
++test "sampling proposals: direct mode returns finite GPU picks with zero whole_rows across ranks" {
++    const a = t.allocator;
++    const vocab: u32 = 1280;
++    const rows = 6;
++    const logits = try a.alloc(f32, rows * vocab);
++    defer a.free(logits);
++    for (logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 719) % 1024)) / 32 - 16;
++    @memset(logits[4 * vocab ..][0..vocab], 1.25);
++    @memset(logits[5 * vocab ..][0..vocab], 0);
++    logits[5 * vocab] = -0.0;
++    const positions = [_]u64{ 0, 7, 1001, 1 << 63, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
++    defer _ = sys.env.unsetenv("TF_DSV41_GUMBEL_DIRECT");
++    try t.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_GUMBEL_DIRECT", "1", 1));
++    for ([_]u64{ 0, std.math.maxInt(u64) }) |seed| for ([_]f64{ 1e-300, 1e-6, 0.7, 1.0, 1.2 }) |temperature| {
++        const config: pipe.Sampling = .{ .seed = seed, .temperature = temperature, .top_k = 0, .top_p = 1 };
++        var expected: [rows]u32 = undefined;
++        try referenceTokens(a, logits, vocab, &positions, config, &expected);
++        for ([_]u32{ 1, 2, 3, 4 }) |world| {
++            const all = (@as(u32, 1) << @intCast(world)) - 1;
++            var c: DirectCase = .{ .logits = logits, .expected = &expected, .positions = &positions, .sampling = config, .vocab = vocab, .world = world, .mask = all };
++            try tp.host.run(world, &c, directRank);
++            for (0..world) |me| {
++                try t.expectEqual(@as(usize, 2), c.calls[me]);
++                try t.expectEqual(@as(usize, 0), c.whole_rows[me]);
++                try t.expectEqual(@as(usize, 0), c.checks[me]);
++            }
++        }
++    };
++    try t.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_GUMBEL_DIRECT", "0", 1));
++    const cfg0: pipe.Sampling = .{ .seed = 7, .temperature = 1.0, .top_k = 0, .top_p = 1 };
++    var exp0: [rows]u32 = undefined;
++    try referenceTokens(a, logits, vocab, &positions, cfg0, &exp0);
++    var c0: DirectCase = .{ .logits = logits, .expected = &exp0, .positions = &positions, .sampling = cfg0, .vocab = vocab, .world = 2, .mask = 3 };
++    try tp.host.run(2, &c0, directRank);
++    for (0..2) |me| {
++        try t.expectEqual(@as(usize, 2), c0.calls[me]);
++        try t.expectEqual(@as(usize, rows), c0.whole_rows[me]);
++        try t.expectEqual(@as(usize, 2 * rows), c0.checks[me]);
++    }
++}
++
++test "sampling proposals: direct mode falls back to wholeRows on invalid rows, faults, mixed images and inf temp" {
++    const a = t.allocator;
++    const vocab: u32 = 1280;
++    const rows = 4;
++    const logits = try a.alloc(f32, rows * vocab);
++    defer a.free(logits);
++    @memset(logits[0..vocab], std.math.nan(f32));
++    @memset(logits[vocab..][0..vocab], std.math.inf(f32));
++    @memset(logits[2 * vocab ..][0..vocab], -std.math.inf(f32));
++    for (logits[3 * vocab ..][0..vocab], 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 64)) - 32;
++    logits[3 * vocab + 777] = std.math.nan(f32);
++    const positions = [_]u64{ 11, 22, 33, 44 };
++    defer _ = sys.env.unsetenv("TF_DSV41_GUMBEL_DIRECT");
++    try t.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_GUMBEL_DIRECT", "1", 1));
++    const cfg: pipe.Sampling = .{ .seed = 99, .temperature = 1.0, .top_k = 0, .top_p = 1 };
++    var expected: [rows]u32 = undefined;
++    try referenceTokens(a, logits, vocab, &positions, cfg, &expected);
++    for ([_]u32{ 1, 2, 3 }) |world| {
++        const all = (@as(u32, 1) << @intCast(world)) - 1;
++        var c: DirectCase = .{ .logits = logits, .expected = &expected, .positions = &positions, .sampling = cfg, .vocab = vocab, .world = world, .mask = all };
++        try tp.host.run(world, &c, directRank);
++        for (0..world) |me| {
++            try t.expectEqual(@as(usize, 2), c.calls[me]);
++            try t.expectEqual(@as(usize, rows), c.whole_rows[me]);
++        }
++    }
++    const finite = try a.alloc(f32, rows * vocab);
++    defer a.free(finite);
++    for (finite, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 521) % 512)) / 16 - 16;
++    var finite_exp: [rows]u32 = undefined;
++    try referenceTokens(a, finite, vocab, &positions, cfg, &finite_exp);
++    for ([_]FaultKind{ .zero_key, .oob_id, .nan_score, .inf_score, .neg_inf_score }) |fault| {
++        var c: DirectCase = .{ .logits = finite, .expected = &finite_exp, .positions = &positions, .sampling = cfg, .vocab = vocab, .world = 3, .mask = 7, .fault_all = true, .fault_kind = fault };
++        try tp.host.run(3, &c, directRank);
++        for (0..3) |me| {
++            try t.expectEqual(@as(usize, 2), c.calls[me]);
++            try t.expectEqual(@as(usize, rows), c.whole_rows[me]);
++        }
++    }
++    for ([_]u32{ 0, 1 }) |mask| {
++        var c: DirectCase = .{ .logits = finite, .expected = &finite_exp, .positions = &positions, .sampling = cfg, .vocab = vocab, .world = 3, .mask = mask };
++        try tp.host.run(3, &c, directRank);
++        for (0..3) |me| {
++            try t.expectEqual(@as(usize, 0), c.calls[me]);
++            try t.expectEqual(@as(usize, rows), c.whole_rows[me]);
++        }
++    }
++    const inf_cfg: pipe.Sampling = .{ .seed = 99, .temperature = std.math.inf(f64), .top_k = 0, .top_p = 1 };
++    var inf_exp: [rows]u32 = undefined;
++    try referenceTokens(a, finite, vocab, &positions, inf_cfg, &inf_exp);
++    var c_inf: DirectCase = .{ .logits = finite, .expected = &inf_exp, .positions = &positions, .sampling = inf_cfg, .vocab = vocab, .world = 2, .mask = 3 };
++    try tp.host.run(2, &c_inf, directRank);
++    for (0..2) |me| {
++        try t.expectEqual(@as(usize, 0), c_inf.calls[me]);
++        try t.expectEqual(@as(usize, rows), c_inf.whole_rows[me]);
++    }
++}
++
++test "sampling proposals: direct mode mixed batch falls back to wholeRows only for invalid rows" {
++    const a = t.allocator;
++    const vocab: u32 = 1280;
++    const rows = 6;
++    const logits = try a.alloc(f32, rows * vocab);
++    defer a.free(logits);
++    for (logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 389) % 1024)) / 32 - 16;
++    logits[1 * vocab + 17] = std.math.nan(f32);
++    @memset(logits[2 * vocab ..][0..vocab], 0);
++    logits[2 * vocab] = -0.0;
++    logits[3 * vocab + 900] = std.math.inf(f32);
++    logits[4 * vocab + 1279] = -std.math.inf(f32);
++    logits[5 * vocab + 512] = 24.0;
++    const positions = [_]u64{ 5, 6, 7, 8, 9, 10 };
++    const cfg: pipe.Sampling = .{ .seed = 4242, .temperature = 1.0, .top_k = 0, .top_p = 1 };
++    var expected: [rows]u32 = undefined;
++    try referenceTokens(a, logits, vocab, &positions, cfg, &expected);
++    defer _ = sys.env.unsetenv("TF_DSV41_GUMBEL_DIRECT");
++    try t.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_GUMBEL_DIRECT", "1", 1));
++    for ([_]u32{ 1, 2, 3, 4 }) |world| {
++        const all = (@as(u32, 1) << @intCast(world)) - 1;
++        var c: DirectCase = .{ .logits = logits, .expected = &expected, .positions = &positions, .sampling = cfg, .vocab = vocab, .world = world, .mask = all };
++        try tp.host.run(world, &c, directRank);
++        for (0..world) |me| {
++            try t.expectEqual(@as(usize, 2), c.calls[me]);
++            try t.expectEqual(@as(usize, 3), c.whole_rows[me]);
++        }
++    }
++    const clean = try a.alloc(f32, rows * vocab);
++    defer a.free(clean);
++    for (clean, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 389) % 1024)) / 32 - 16;
++    var clean_exp: [rows]u32 = undefined;
++    try referenceTokens(a, clean, vocab, &positions, cfg, &clean_exp);
++    var c1: DirectCase = .{ .logits = clean, .expected = &clean_exp, .positions = &positions, .sampling = cfg, .vocab = vocab, .world = 4, .mask = 15, .fault_row = 2, .fault_kind = .oob_id };
++    try tp.host.run(4, &c1, directRank);
++    for (0..4) |me| {
++        try t.expectEqual(@as(usize, 2), c1.calls[me]);
++        try t.expectEqual(@as(usize, 1), c1.whole_rows[me]);
++    }
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index c5d5cf43..27e475d3 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -27,6 +27,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_FLOOR_PRICE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSIONS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SAMPLING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_GUMBEL_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SLOT_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FORMS_INPLACE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_EX_STACKS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index fe88bbce..4d0173f0 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -267,6 +267,7 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
+         try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_GM_V3", raw));
+         try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_DRAFTS", raw));
+         try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_SAMPLING", raw));
++        try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_GUMBEL_DIRECT", raw));
+         try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_COPY_DRAFTER", raw));
+     }
+     try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
