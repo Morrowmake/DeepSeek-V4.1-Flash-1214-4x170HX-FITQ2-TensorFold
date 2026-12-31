@@ -31,3 +31,18 @@ Pass overrides such as `-e EDIT_LEARNER=0` or `-e CONCURRENT_DRAFT=1` before the
 To push a locally built image to a container registry (for example GHCR) so other machines can pull it without building from source, run `GHCR_IMAGE=ghcr.io/<owner>/<name> ./scripts/publish-image.sh`.
 
 All ranks run in one PID namespace. A host policy that prevents sibling access to procfs file descriptors will prevent shared Engram initialization. Use the [native instructions](../README.md) if those permissions are unavailable.
+
+### Many long-running sessions
+
+With an image built from this checkout, add `-e FITQ_PROFILE=long-sessions` before the image name in either run command. For a prebuilt image that predates the profile, also mount this checkout's config with `-v "$PWD/scripts/config.sh:/opt/recipe/scripts/config.sh:ro"` from the recipe root. The startup banner should show `Shared KV  7340032 tokens`. See [profile trade-offs](../README.md#many-long-running-sessions).
+
+For a second tier of cache, you can store displaced snapshots on a private tmpfs. We used the following optional Docker arguments alongside the profile when testing 25 clients. Add them before the image name.
+
+```bash
+--tmpfs /run/fitq-kv:rw,nosuid,nodev,noexec,size=36g,mode=0700 \
+-e TF_DSV41_SESSION_DISK=/run/fitq-kv \
+-e TF_DSV41_SESSION_DISK_GIB=8 -e TF_DSV41_SESSION_DISK_MIN=4096 \
+-e TF_DSV41_SESSION_SKIP_COVERED=1 -e TF_SESSIONS_DISK_URING=0
+```
+
+The tmpfs uses host memory on demand and loses its contents when the container stops. Allow 8 GiB per rank plus headroom for pending writes. Omit these arguments if the host lacks that headroom.
