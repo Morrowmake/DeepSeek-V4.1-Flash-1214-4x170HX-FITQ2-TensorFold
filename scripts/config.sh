@@ -7,6 +7,7 @@ cd "$ROOT"
 if [[ -f scripts/local.sh ]]; then source scripts/local.sh; fi
 : "${MODEL_DIR:=$HOME/models/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw}"
 : "${HOST:=127.0.0.1}" "${PORT:=8000}" "${API_KEY:=}"
+: "${FITQ_PROFILE:=default}"
 : "${CONCURRENT_DRAFT:=1}" "${WKV_COMPACT:=1}" "${EDIT_LEARNER:=1}" "${DRAFT_DEPTH:=7}"
 : "${DRAFT_1AG:=1}" "${ROWS_CAP:=16}"
 : "${CONTEXT:=524288}"
@@ -37,6 +38,7 @@ validate_config() {
   [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && ((PORT <= 65535)) || die 'Invalid PORT.'
   [[ $HOST == 127.0.0.1 || $HOST == localhost || -n $API_KEY ]] || die 'Set API_KEY before binding a public interface.'
   [[ $API_KEY != *[[:space:]]* ]] || die 'API_KEY must not contain whitespace.'
+  [[ $FITQ_PROFILE == default || $FITQ_PROFILE == long-sessions ]] || die 'FITQ_PROFILE must be default or long-sessions.'
   [[ $DRAFT_DEPTH =~ ^[567]$ ]] || die 'DRAFT_DEPTH must be 5, 6 or 7.'
   [[ $ROWS_CAP =~ ^[1-9][0-9]*$ ]] && ((ROWS_CAP >= 16 && ROWS_CAP <= 64)) || die 'ROWS_CAP must be 16..64.'
   [[ $CONTEXT =~ ^[1-9][0-9]*$ ]] && ((CONTEXT >= 4096 && CONTEXT <= 1048576)) || die 'CONTEXT must be 4096..1048576.'
@@ -74,6 +76,15 @@ export TF_DSV41_GRAPHS=1 TF_DSV41_GRAPHS_MAX=128 TF_DSV41_GRAPH_MARKS=8 TF_DSV41
 export TF_DSV41_SAMPLING=1 TF_DSV41_GUMBEL_DIRECT=$GUMBEL_DIRECT
 export TF_DSV41_DEPTH=cost TF_DSV41_DRAFT_SKIP=1 TF_DSV41_CALIB=zig TF_DSV41_CALIB_CYCLE=6
 export TF_DSV41_CALIB_RECHECK=6 TF_DSV41_CALIB_REPS=7 TF_DSV41_CALIB_WARM=2 TF_EDIT_COPY_DRAFT=0
+
+# Interleave prefill with decode and keep more independent histories between turns.
+# At 2K rows we can reuse the wide prefill workspace and attention replica budget for KV.
+if [[ $FITQ_PROFILE == long-sessions ]]; then
+  export TF_DSV41_PF_4K=0 TF_DSV41_PF_4K_MEMORY_OK=0 TF_DSV41_PF_TBO=0 TF_DSV41_REPL_ATTN=0
+  export TF_DSV41_PREFILL_PIECES=1 TF_DSV41_PREFILL_ROWS=2048 TF_DSV41_PREFILL_SHARE=0.5
+  export TF_DSV41_POOL_TOKENS=7340032
+fi
+
 export MODEL_DIR API_KEY
 export SERVED_NAME=deepseek-v4.1-flash
 client_host=$HOST

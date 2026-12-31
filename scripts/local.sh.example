@@ -3,6 +3,7 @@
 : "${HOST:=127.0.0.1}"
 : "${PORT:=8000}"
 : "${API_KEY:=}"
+: "${FITQ_PROFILE:=default}" # Use long-sessions for many independent multi-turn clients.
 : "${CONTEXT:=524288}"      # Default 512K per-request context (up to 1048576).
 : "${CONCURRENT_DRAFT:=1}"
 : "${DRAFT_1AG:=1}"

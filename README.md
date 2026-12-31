@@ -63,6 +63,7 @@ The default endpoint binds to loopback. Set `API_KEY` before changing `HOST` to 
 | `MODEL_DIR` | Download directory above | Absolute path containing the manifest, tokenizer, config and shards |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | HTTP listener. The ranks use loopback port 29500 for coordination. |
 | `API_KEY` | Empty | Bearer key for chat requests |
+| `FITQ_PROFILE` | `default` | Use [`long-sessions`](#many-long-running-sessions) for clients that take turns returning to long histories. |
 | `CONTEXT` | `524288` | Per-request context window (`512K` default; supports up to `1048576` / `1M`) |
 | `DRAFT_DEPTH` | `7` | Solo proposal limit. Supported values are 5, 6 and 7. |
 | `CONCURRENT_DRAFT` | `1` | Adaptive speculative drafting across 1–16 streams from measured host timings (`TF_DSV41_CALIB=zig`) |
@@ -74,7 +75,7 @@ The default endpoint binds to loopback. Set `API_KEY` before changing `HOST` to 
 | `MAX_TOKENS` | `262144` | Default per-request completion cap |
 | `SESSION_RAM_MIB` | `8192` | Host session KV cache budget per rank (`32 GiB` total across 4 ranks) |
 
-The profile uses devices `0,1,2,3` in PCI bus order, a `524,288`-token (`512K`) default per-request context limit (configurable up to `1,048,576` via `CONTEXT`), 16 slots and **3,145,728 pooled KV tokens**. The pool is shared across slots. Independent long prompts compete for that capacity.
+The default profile uses devices `0,1,2,3` in PCI bus order, a `524,288`-token (`512K`) default per-request context limit (configurable up to `1,048,576` via `CONTEXT`), 16 slots and **3,145,728 pooled KV tokens**. The pool is shared across slots. Independent long prompts compete for that capacity.
 
 Complete 16,384-token replay chunks use replicated attention. Decode always uses the local shard. Packed Engram exchange uses host shared memory during decode. The transport uses a direct mailbox with lossless BF16 compression. First startup measures host verify/draft latencies once (`TF_DSV41_CALIB=zig`, ~3.5 s) and caches them under `.runtime/calib/` for subsequent restarts.
 
@@ -85,6 +86,20 @@ Complete 16,384-token replay chunks use replicated attention. Decode always uses
 WKV_COMPACT=0 EDIT_LEARNER=0 ./start.sh restart
 ./stop.sh
 ```
+
+### Many long-running sessions
+
+When more clients than slots alternate between generation and tool calls, the shared KV pool can fill up with independent histories. An evicted prefix has to be processed again on the next turn. Look for repeated `cache=evicted`, low `cached` counts and rising `queued` times in `.runtime/logs/rank-0.log`.
+
+```bash
+FITQ_PROFILE=long-sessions ./start.sh
+```
+
+To persist the choice, set `FITQ_PROFILE=long-sessions` in `scripts/local.sh`. Drain active work before using `./start.sh restart`. Set `FITQ_PROFILE=default` to switch back. See [Docker instructions](docker/README.md#many-long-running-sessions) for container launches.
+
+The profile keeps **16 active slots** and the same per-request context limit. It trades the wide prefill workspace and replicated attention for **7,340,032 pooled KV tokens**. TensorFold interleaves 2,048-row prefill pieces with decode at a target prefill share of 0.5. Large cold prompts can take longer to process. Check free GPU memory and queue times with your workload.
+
+Each active slot also reserves space for its requested output. For example, 16 requests allowing 32,768 output tokens each reserve 524,288 tokens in total. That leaves about 6.82M tokens for histories before overhead, compared with 2.62M under the default profile.
 
 ## Verify a running server
 
