@@ -9,7 +9,7 @@ Run [the FITQ 2.60 bpw checkpoint](https://huggingface.co/Morrowmake/DeepSeek-V4
 - Use four 64 GiB CMP 170HX cards with working direct peer access **between every pair**. Check both directions with a CUDA peer-copy correctness test. A topology listing alone cannot establish that the copies preserve data.
 - Use a 64-bit Linux host, Bash, Git, GNU coreutils, util-linux, Python 3.10+, Zig **0.17.0**, CUDA Toolkit **13.3**, a compatible NVIDIA driver and NCCL. Make `nvcc` and `zig` available on `PATH` and `libnccl.so.2` discoverable by the loader.
 - [Measured] The [checkpoint](https://huggingface.co/Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw) occupies **314.48 GiB** across **49 safetensors shards** and metadata. GPU weights total **175.67 GiB**, including the **6.74 GiB fq4** DSpark drafter. The **138.76 GiB** packed fq6 Engram tables stay in host memory. Allow extra storage for the build and assets.
-- [Estimated] Plan for at least 256 GiB of host RAM, preferably more for filesystem cache. Allow 192 MiB or more of free shared memory, a common PID namespace and access to sibling process file descriptors through procfs.
+- [Estimated] Plan for at least 256 GiB of host RAM, preferably more for filesystem cache. Hosts with less RAM still work: the Engram tables are read from the checkpoint on demand (see [Hosts with less RAM than the Engram tables](#hosts-with-less-ram-than-the-engram-tables)). Allow 192 MiB or more of free shared memory, a common PID namespace and access to sibling process file descriptors through procfs.
 
 ## Quick start
 
@@ -55,6 +55,58 @@ The default endpoint binds to loopback. Set `API_KEY` before changing `HOST` to 
 | **JSON** | **`417.7`** | **`582.0`** | **`590.5`** | **`630.8`** | **`695.5`** |
 
 [Measured] **Exactness & runtime checks:** `18/18` `0.000000` per-token logprob diff across `B=1,2,3,4,8,16` (vs solo), `22/22` short-prompt sweep (`pt=15..36`), `34/34` `96`-token repeats, `28/28` vs solo, exact seeded `T=0.7` & `T=1.0` (`B=1` & `B=4`), strict `xgrammar` JSON schema PASS, and `1M` needle PASS (`56.9 GiB/GPU` at `512K` default / `58.4 GiB/GPU` at `1M`, `0%` idle at `42–60 W`). See [docs/speed/RESULTS.md](docs/speed/RESULTS.md) for the full A/B breakdown.
+
+
+### Hosts with less RAM than the Engram tables
+
+The `138.76 GiB` of Engram tables are memory-mapped from the checkpoint. With less RAM than that, cold rows are read from the NVMe while decoding. `patches/recipe-only/0006-engram-read-ahead.patch` queues those reads ahead (`MADV_WILLNEED` on the rows of the coming windows, including the draft-end warm when the Engram gate is off; prompt scans over 4,096 rows keep 8 rows queued ahead of each decoding lane instead of queueing the whole prompt at once) and keeps a packed-row cache, so the device serves them at queue depth instead of one page fault at a time. `TF_DSV41_ENGRAM_ADVISE=0` turns the read-ahead off.
+
+[Measured] `4×` A100 80GB PCIe, **62 GB host RAM** (container limit `48 GiB`), Engram on a PCIe Gen3 DRAM-less NVMe (`8.3k` random 4K reads/s at QD1, `188k` at QD32). Same binary and host, `TF_DSV41_ENGRAM_ADVISE=1` vs `0`; `sparkDash` `T=1.0`, `thinking=false`, `max_tokens=400`; median of 6 runs:
+
+| Prose decode (aggregate `tok/s`) | `C1` | `C2` | `C4` | `C8` | `C16` | Major page faults / run |
+|---|---:|---:|---:|---:|---:|---:|
+| Read-ahead on (default) | **`234.4`** | **`352.9`** | **`511.3`** | **`649.5`** | **`707.5`** | `~0.2k` |
+| Read-ahead off | `144.6` | `201.0` | `290.2` | `377.1` | `482.6` | `~321k` |
+
+| Cold prefill (`tok/s`) | `4K` | `8K` | `16K` | `32K` | `64K` | `128K` | `256K` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Read-ahead on (default) | `12,307` | `13,823` | `16,001` | `17,514` | **`7,755`** | **`6,844`** | **`6,783`** |
+| Read-ahead off | `14,118` | `13,381` | `18,968` | `19,724` | `6,225` | `5,778` | `5,962` |
+| Unpatched recipe | `11,953` | `14,045` | `7,304` | `2,905` | `2,874` | `2,881` | `2,072` |
+
+| TTFT (cold prefill) | `4K` | `8K` | `16K` | `32K` | `64K` | `128K` | `256K` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Read-ahead on (default) | `0.41 s` | `0.67 s` | `1.10 s` | `1.95 s` | `8.53 s` | `19.23 s` | `38.72 s` |
+| Read-ahead off | `0.40 s` | `0.72 s` | `0.98 s` | `1.77 s` | `10.64 s` | `22.80 s` | `44.08 s` |
+| Unpatched recipe | `0.48 s` | `0.72 s` | `2.39 s` | `11.43 s` | `22.95 s` | `45.64 s` | `126.67 s` |
+
+Up to `32K` the packed-row cache serves most prompt rows and the `madvise` calls cost about 10%; beyond that the read-ahead wins by 16–25%. The unpatched rows are the recipe without this patch on the same host (`40 GiB` container limit); its prose decode was `130.9 / 184.2 / 255.5 / 325.0 / 451.5`. These cold runs were measured before the prompt-scan read-ahead was bounded (about `85k` reads/s of the device's `188k`); the bounded runs below reach `127–136k` reads/s.
+
+[Measured] Bounded prompt-scan read-ahead, same host, quiet (no other load), page cache warm from earlier runs (sparkDash reuses its prompts), 2 runs each. "Whole-window" is the earlier revision of this patch, which queued every row of a prompt at once:
+
+| Prefill `tok/s` (TTFT) | `4K` | `8K` | `16K` | `32K` | `64K` | `128K` | `256K` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Bounded, run 1 | `11,219` (`0.45 s`) | `13,593` (`0.68 s`) | `18,900` (`0.94 s`) | `19,778` (`1.74 s`) | `13,250` (`5.03 s`) | `14,174` (`9.33 s`) | `14,726` (`17.88 s`) |
+| Bounded, run 2 | `11,167` (`0.45 s`) | `13,231` (`0.70 s`) | `18,443` (`0.96 s`) | `19,766` (`1.73 s`) | `14,024` (`4.75 s`) | `14,450` (`9.15 s`) | `14,995` (`17.56 s`) |
+| Whole-window, run 1 | `13,405` (`0.39 s`) | `13,366` (`0.69 s`) | `18,493` (`0.96 s`) | `19,069` (`1.80 s`) | `14,075` (`4.73 s`) | `14,517` (`9.11 s`) | `15,095` (`17.44 s`) |
+| Whole-window, run 2 | `11,261` (`0.44 s`) | `13,209` (`0.69 s`) | `18,301` (`0.97 s`) | `19,176` (`1.79 s`) | `14,198` (`4.69 s`) | `13,673` (`9.66 s`) | `7,557` (`34.77 s`) |
+
+| Decode (`C1` median, `C2+` aggregate `tok/s`) | `C1` | `C2` | `C4` | `C8` | `C16` |
+|---|---:|---:|---:|---:|---:|
+| Bounded r1, prose | `203.6` | `339.8` | `496.9` | `626.8` | `697.1` |
+| Bounded r1, code | `212.0` | `341.0` | `485.4` | `646.7` | `735.3` |
+| Bounded r1, JSON | `422.5` | `584.4` | `686.6` | `737.7` | `829.3` |
+| Bounded r2, prose | `230.2` | `331.6` | `482.4` | `621.1` | `705.8` |
+| Bounded r2, code | `227.1` | `332.1` | `482.9` | `620.0` | `694.3` |
+| Bounded r2, JSON | `414.6` | `633.6` | `683.5` | `746.8` | `817.1` |
+| Whole-window r1, prose | `216.5` | `305.6` | `479.5` | `598.0` | `662.0` |
+| Whole-window r1, code | `243.0` | `373.5` | `514.3` | `639.6` | `749.6` |
+| Whole-window r1, JSON | `401.4` | `600.2` | `693.1` | `751.7` | `766.4` |
+| Whole-window r2, prose | `199.7` | `261.3` | `370.9` | `520.8` | `602.2` |
+| Whole-window r2, code | `188.8` | `314.2` | `437.0` | `594.0` | `695.8` |
+| Whole-window r2, JSON | `354.0` | `552.5` | `647.4` | `743.8` | `800.9` |
+
+On a quiet host the two are within run-to-run noise. The bounding matters under concurrent load: with the whole-window version, a `256K` prompt during real traffic queued over 2,000 reads on the device and ran at `1,867 tok/s` (`141 s` TTFT), because the rows the lanes needed next waited behind reads for the end of the prompt. Bounded, the device holds about 110–170 reads in flight and served `127–136k` reads/s during `64K`–`128K` prefill.
 
 ## Configuration
 

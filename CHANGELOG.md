@@ -1,5 +1,9 @@
 # Changelog
 
+## 2027-01-01
+
+- Add Engram read-ahead for hosts that cannot keep the `138.76 GiB` tables resident (`patches/recipe-only/0006-engram-read-ahead.patch`): `MADV_WILLNEED` on a window's uncached rows (bounded per lane for prompt scans over 4,096 rows), the source's `issue` read-ahead hook, the draft-end warm without the Engram gate, and a packed-row cache. On a 62 GB host, prose decode `C1` `144.6 -> 234.4 tok/s` and major page faults per run `~321k -> ~0.2k`; `TF_DSV41_ENGRAM_ADVISE=0` restores the previous behaviour.
+
 ## 2026-12-31
 
 - Default per-request context to `524,288` (`512K`, configurable up to `1,048,576` via `CONTEXT`), raise default CUDA row-graph cache cap to `128`, and cache checkpoint verification (`.runtime/verified`) separately from `CONTEXT`/recipe signatures so changing `CONTEXT` skips re-hashing unchanged shards.
