@@ -9,7 +9,7 @@ Run [the FITQ 2.60 bpw checkpoint](https://huggingface.co/Morrowmake/DeepSeek-V4
 - Use four 64 GiB CMP 170HX cards with working direct peer access **between every pair**. Check both directions with a CUDA peer-copy correctness test. A topology listing alone cannot establish that the copies preserve data.
 - Use a 64-bit Linux host, Bash, Git, GNU coreutils, util-linux, Python 3.10+, Zig **0.17.0**, CUDA Toolkit **13.3**, a compatible NVIDIA driver and NCCL. Make `nvcc` and `zig` available on `PATH` and `libnccl.so.2` discoverable by the loader.
 - [Measured] The [checkpoint](https://huggingface.co/Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw) occupies **314.48 GiB** across **49 safetensors shards** and metadata. GPU weights total **175.67 GiB**, including the **6.74 GiB fq4** DSpark drafter. The **138.76 GiB** packed fq6 Engram tables stay in host memory. Allow extra storage for the build and assets.
-- [Estimated] Plan for at least 256 GiB of host RAM, preferably more for filesystem cache. Allow 192 MiB or more of free shared memory, a common PID namespace and access to sibling process file descriptors through procfs.
+- [Estimated] Plan for at least 256 GiB of host RAM, preferably more for filesystem cache. Hosts with less RAM still work: the Engram tables are read from the checkpoint on demand (see [Hosts with less RAM than the Engram tables](#hosts-with-less-ram-than-the-engram-tables)). Allow 192 MiB or more of free shared memory, a common PID namespace and access to sibling process file descriptors through procfs.
 
 ## Quick start
 
@@ -55,6 +55,25 @@ The default endpoint binds to loopback. Set `API_KEY` before changing `HOST` to 
 | **JSON** | **`417.7`** | **`582.0`** | **`590.5`** | **`630.8`** | **`695.5`** |
 
 [Measured] **Exactness & runtime checks:** `18/18` `0.000000` per-token logprob diff across `B=1,2,3,4,8,16` (vs solo), `22/22` short-prompt sweep (`pt=15..36`), `34/34` `96`-token repeats, `28/28` vs solo, exact seeded `T=0.7` & `T=1.0` (`B=1` & `B=4`), strict `xgrammar` JSON schema PASS, and `1M` needle PASS (`56.9 GiB/GPU` at `512K` default / `58.4 GiB/GPU` at `1M`, `0%` idle at `42–60 W`). See [docs/speed/RESULTS.md](docs/speed/RESULTS.md) for the full A/B breakdown.
+
+
+### Hosts with less RAM than the Engram tables
+
+The `138.76 GiB` of Engram tables are memory-mapped from the checkpoint. With less RAM than that, cold rows are read from the NVMe while decoding. `patches/recipe-only/0006-engram-read-ahead.patch` queues those reads ahead (`MADV_WILLNEED` on the rows of the coming windows, including the draft-end warm when the Engram gate is off) and keeps a packed-row cache, so the device serves them at queue depth instead of one page fault at a time. `TF_DSV41_ENGRAM_ADVISE=0` turns the read-ahead off.
+
+[Measured] `4×` A100 80GB PCIe, **62 GB host RAM** (container limit `48 GiB`), Engram on a PCIe Gen3 DRAM-less NVMe (`8.3k` random 4K reads/s at QD1, `188k` at QD32). Same binary and host, `TF_DSV41_ENGRAM_ADVISE=1` vs `0`; `sparkDash` `T=1.0`, `thinking=false`, `max_tokens=400`; median of 6 runs:
+
+| Prose decode (aggregate `tok/s`) | `C1` | `C2` | `C4` | `C8` | `C16` | Major page faults / run |
+|---|---:|---:|---:|---:|---:|---:|
+| Read-ahead on (default) | **`234.4`** | **`352.9`** | **`511.3`** | **`649.5`** | **`707.5`** | `~0.2k` |
+| Read-ahead off | `144.6` | `201.0` | `290.2` | `377.1` | `482.6` | `~321k` |
+
+| Cold prefill (`tok/s`) | `4K` | `8K` | `16K` | `32K` | `64K` | `128K` | `256K` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Read-ahead on (default) | `12,307` | `13,823` | `16,001` | `17,514` | **`7,755`** | **`6,844`** | **`6,783`** |
+| Read-ahead off | `14,118` | `13,381` | `18,968` | `19,724` | `6,225` | `5,778` | `5,962` |
+
+Up to `32K` the packed-row cache serves most prompt rows and the `madvise` calls cost about 10%; beyond that the read-ahead wins by 16–25%. Before the patch (the unpatched recipe on the same host, `40 GiB` container limit) prose decode was `130.9 / 184.2 / 255.5 / 325.0 / 451.5` and prefill fell to `2,904` at `32K` and `2,072 tok/s` at `256K`.
 
 ## Configuration
 
