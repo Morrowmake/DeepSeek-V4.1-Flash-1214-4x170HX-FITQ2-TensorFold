@@ -59,7 +59,7 @@ The default endpoint binds to loopback. Set `API_KEY` before changing `HOST` to 
 
 ### Hosts with less RAM than the Engram tables
 
-The `138.76 GiB` of Engram tables are memory-mapped from the checkpoint. With less RAM than that, cold rows are read from the NVMe while decoding. `patches/recipe-only/0006-engram-read-ahead.patch` queues those reads ahead (`MADV_WILLNEED` on the rows of the coming windows, including the draft-end warm when the Engram gate is off) and keeps a packed-row cache, so the device serves them at queue depth instead of one page fault at a time. `TF_DSV41_ENGRAM_ADVISE=0` turns the read-ahead off.
+The `138.76 GiB` of Engram tables are memory-mapped from the checkpoint. With less RAM than that, cold rows are read from the NVMe while decoding. `patches/recipe-only/0006-engram-read-ahead.patch` queues those reads ahead (`MADV_WILLNEED` on the rows of the coming windows, including the draft-end warm when the Engram gate is off; prompt scans over 4,096 rows keep 8 rows queued ahead of each decoding lane instead of queueing the whole prompt at once) and keeps a packed-row cache, so the device serves them at queue depth instead of one page fault at a time. `TF_DSV41_ENGRAM_ADVISE=0` turns the read-ahead off.
 
 [Measured] `4×` A100 80GB PCIe, **62 GB host RAM** (container limit `48 GiB`), Engram on a PCIe Gen3 DRAM-less NVMe (`8.3k` random 4K reads/s at QD1, `188k` at QD32). Same binary and host, `TF_DSV41_ENGRAM_ADVISE=1` vs `0`; `sparkDash` `T=1.0`, `thinking=false`, `max_tokens=400`; median of 6 runs:
 
@@ -81,6 +81,32 @@ The `138.76 GiB` of Engram tables are memory-mapped from the checkpoint. With le
 | Unpatched recipe | `0.48 s` | `0.72 s` | `2.39 s` | `11.43 s` | `22.95 s` | `45.64 s` | `126.67 s` |
 
 Up to `32K` the packed-row cache serves most prompt rows and the `madvise` calls cost about 10%; beyond that the read-ahead wins by 16–25%. The unpatched rows are the recipe without this patch on the same host (`40 GiB` container limit); its prose decode was `130.9 / 184.2 / 255.5 / 325.0 / 451.5`. Beyond `32K` prefill is still below the reference rig (it reached about `85k` reads/s of the device's `188k`, so the prompt-scan reads are not yet deep enough).
+
+[Measured] Bounded prompt-scan read-ahead, same host, quiet (no other load), page cache warm from earlier runs (sparkDash reuses its prompts), 2 runs each. "Whole-window" is the earlier revision of this patch, which queued every row of a prompt at once:
+
+| Prefill `tok/s` (TTFT) | `4K` | `8K` | `16K` | `32K` | `64K` | `128K` | `256K` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Bounded, run 1 | `11,219` (`0.45 s`) | `13,593` (`0.68 s`) | `18,900` (`0.94 s`) | `19,778` (`1.74 s`) | `13,250` (`5.03 s`) | `14,174` (`9.33 s`) | `14,726` (`17.88 s`) |
+| Bounded, run 2 | `11,167` (`0.45 s`) | `13,231` (`0.70 s`) | `18,443` (`0.96 s`) | `19,766` (`1.73 s`) | `14,024` (`4.75 s`) | `14,450` (`9.15 s`) | `14,995` (`17.56 s`) |
+| Whole-window, run 1 | `13,405` (`0.39 s`) | `13,366` (`0.69 s`) | `18,493` (`0.96 s`) | `19,069` (`1.80 s`) | `14,075` (`4.73 s`) | `14,517` (`9.11 s`) | `15,095` (`17.44 s`) |
+| Whole-window, run 2 | `11,261` (`0.44 s`) | `13,209` (`0.69 s`) | `18,301` (`0.97 s`) | `19,176` (`1.79 s`) | `14,198` (`4.69 s`) | `13,673` (`9.66 s`) | `7,557` (`34.77 s`) |
+
+| Decode (`C1` median, `C2+` aggregate `tok/s`) | `C1` | `C2` | `C4` | `C8` | `C16` |
+|---|---:|---:|---:|---:|---:|
+| Bounded r1, prose | `203.6` | `339.8` | `496.9` | `626.8` | `697.1` |
+| Bounded r1, code | `212.0` | `341.0` | `485.4` | `646.7` | `735.3` |
+| Bounded r1, JSON | `422.5` | `584.4` | `686.6` | `737.7` | `829.3` |
+| Bounded r2, prose | `230.2` | `331.6` | `482.4` | `621.1` | `705.8` |
+| Bounded r2, code | `227.1` | `332.1` | `482.9` | `620.0` | `694.3` |
+| Bounded r2, JSON | `414.6` | `633.6` | `683.5` | `746.8` | `817.1` |
+| Whole-window r1, prose | `216.5` | `305.6` | `479.5` | `598.0` | `662.0` |
+| Whole-window r1, code | `243.0` | `373.5` | `514.3` | `639.6` | `749.6` |
+| Whole-window r1, JSON | `401.4` | `600.2` | `693.1` | `751.7` | `766.4` |
+| Whole-window r2, prose | `199.7` | `261.3` | `370.9` | `520.8` | `602.2` |
+| Whole-window r2, code | `188.8` | `314.2` | `437.0` | `594.0` | `695.8` |
+| Whole-window r2, JSON | `354.0` | `552.5` | `647.4` | `743.8` | `800.9` |
+
+On a quiet host the two are within run-to-run noise. The bounding matters under concurrent load: with the whole-window version, a `256K` prompt during real traffic queued over 2,000 reads on the device and ran at `1,867 tok/s` (`141 s` TTFT), because the rows the lanes needed next waited behind reads for the end of the prompt. Bounded, the device holds about 110–170 reads in flight and served `127–136k` reads/s during `64K`–`128K` prefill.
 
 ## Configuration
 

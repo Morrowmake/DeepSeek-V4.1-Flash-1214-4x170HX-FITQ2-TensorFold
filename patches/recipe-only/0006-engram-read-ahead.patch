@@ -1,4 +1,4 @@
-From 4db5f2a68c63ad0e5f68519a0cea073391692fc9 Mon Sep 17 00:00:00 2001
+From 3c16f8e7f7496dbf54738533bf06db599070f38f Mon Sep 17 00:00:00 2001
 From: Miguel Camba <265339+cibernox@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 04:32:54 +0100
 Subject: [PATCH] dsv41 FITQ2 Engram: read ahead when the table is not resident
@@ -26,11 +26,11 @@ thread, so the device serves them at queue depth 1.
  docs/environment-names.md                     |  1 +
  docs/environment.md                           |  1 +
  .../families/deepseek_v41/batch_engram.zig    | 14 ++-
- .../families/deepseek_v41/engram_fitq2.zig    | 67 +++++++++++++--
- zig/src/families/deepseek_v41/engram_hot.zig  | 86 +++++++++++++++++++
+ .../families/deepseek_v41/engram_fitq2.zig    | 91 ++++++++++++++++---
+ zig/src/families/deepseek_v41/engram_hot.zig  | 86 ++++++++++++++++++
  .../deepseek_v41/env_validate_test.zig        |  2 +-
  zig/src/platform/environment_dsv41_rules.zig  |  1 +
- 7 files changed, 159 insertions(+), 13 deletions(-)
+ 7 files changed, 181 insertions(+), 15 deletions(-)
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
 index 8d4fd3b5..88a148d6 100644
@@ -97,19 +97,24 @@ index dda120fb..5e030773 100644
  
  /// Each Engram layer's window rows through the forward's source; padding rows copy the last real row.
 diff --git a/zig/src/families/deepseek_v41/engram_fitq2.zig b/zig/src/families/deepseek_v41/engram_fitq2.zig
-index 4cc3f94a..827f1468 100644
+index 4cc3f94a..e223027b 100644
 --- a/zig/src/families/deepseek_v41/engram_fitq2.zig
 +++ b/zig/src/families/deepseek_v41/engram_fitq2.zig
-@@ -2,6 +2,8 @@
+@@ -2,6 +2,13 @@
  
  const std = @import("std");
  const builtin = @import("builtin");
++/// Rows each prompt-scan lane keeps queued ahead: 8 lanes x 4 ranks x 8 = 256 reads in flight, several times
++/// the depth a DRAM-less NVMe needs to saturate, without the multi-thousand-deep queue a whole prompt makes.
++const lane_ahead: usize = 8;
++/// Windows up to this many rows (batched decode) are queued whole before decoding, as short windows are.
++const full_advise_rows: usize = 4096;
 +/// Packed Engram rows kept per layer on each rank (about 200 B each, committed as they fill).
 +const packed_cache_rows: usize = 4 << 20;
  const core = @import("core");
  const Config = @import("config.zig").Config;
  const Pack = @import("pack.zig").Pack;
-@@ -80,7 +82,7 @@ const LayerView = struct {
+@@ -80,7 +87,7 @@ const LayerView = struct {
      streams: MappedSpan = .{},
      scales: MappedSpan = .{},
  
@@ -118,7 +123,7 @@ index 4cc3f94a..827f1468 100644
  
      fn close(v: *LayerView, a: std.mem.Allocator) void {
          v.cache.deinit(a);
-@@ -102,6 +104,8 @@ pub const Fitq2Engram = struct {
+@@ -102,6 +109,8 @@ pub const Fitq2Engram = struct {
      layers: []LayerView,
      workers: Workers = .{},
      host_gather: bool = false,
@@ -127,7 +132,7 @@ index 4cc3f94a..827f1468 100644
      // The row graph uses its padded bucket, which can differ from the forward's current prompt length.
      batch_rows: usize = 0,
      exchange: ?@import("engram_exchange.zig").Exchange = null,
-@@ -148,10 +152,10 @@ pub const Fitq2Engram = struct {
+@@ -148,10 +157,10 @@ pub const Fitq2Engram = struct {
              errdefer sc_map.close();
              try sc_map.prefault();
              try st_map.prefault();
@@ -141,7 +146,7 @@ index 4cc3f94a..827f1468 100644
              views[i] = .{
                  .cache = cache,
                  .layer = sp.layer,
-@@ -166,7 +170,8 @@ pub const Fitq2Engram = struct {
+@@ -166,7 +175,8 @@ pub const Fitq2Engram = struct {
              };
              built += 1;
          }
@@ -151,7 +156,7 @@ index 4cc3f94a..827f1468 100644
          self.prefill = try gpa.create(Prefill);
          errdefer gpa.destroy(self.prefill);
          try self.workers.start();
-@@ -191,8 +196,22 @@ pub const Fitq2Engram = struct {
+@@ -191,8 +201,22 @@ pub const Fitq2Engram = struct {
          .rows = rowsFn,
      };
  
@@ -176,7 +181,24 @@ index 4cc3f94a..827f1468 100644
      }
  
      fn readTile(v: *const LayerView, rel: usize, dst: *hot.Tile) void {
-@@ -224,7 +243,7 @@ pub const Fitq2Engram = struct {
+@@ -202,7 +226,16 @@ pub const Fitq2Engram = struct {
+     }
+ 
+     fn decodeRange(v: *const LayerView, idx: []const i64, dim: usize, out: []u16, err_out: *?anyerror) void {
++        decodeRangeAhead(v, idx, dim, out, err_out, 0);
++    }
++
++    /// `decodeRange` that keeps `ahead` uncached rows' pages queued in front of the row it decodes (0: none).
++    /// Bounding the depth matters: queueing a whole prompt's rows at once fills the device queue, and the rows
++    /// the lanes need next then wait behind reads they will not need for a long time.
++    fn decodeRangeAhead(v: *const LayerView, idx: []const i64, dim: usize, out: []u16, err_out: *?anyerror, ahead: usize) void {
++        if (ahead > 0) adviseRows(v, idx[0..@min(ahead, idx.len)]);
+         for (idx, 0..) |raw_id, r| {
++            if (ahead > 0 and r + ahead < idx.len) adviseRows(v, idx[r + ahead ..][0..1]);
+             if (r + 8 < idx.len) {
+                 const next = idx[r + 8];
+                 if (next >= 0 and next >= v.lo and next < v.hi) {
+@@ -224,7 +257,7 @@ pub const Fitq2Engram = struct {
              }
              const rel: usize = @intCast(id - v.lo);
              if (v.cache.tags.len > 0) {
@@ -185,7 +207,7 @@ index 4cc3f94a..827f1468 100644
                  continue;
              }
              const row_bytes = v.streams.slice[rel * v.row_bytes ..][0..v.row_bytes];
-@@ -236,11 +255,41 @@ pub const Fitq2Engram = struct {
+@@ -236,18 +269,52 @@ pub const Fitq2Engram = struct {
          }
      }
  
@@ -223,11 +245,38 @@ index 4cc3f94a..827f1468 100644
          if (li >= self.layers.len) return error.NotEngram;
          const v = &self.layers[li];
          if (dim != v.dim or out.len < idx.len * dim) return error.BadEngramHost;
-+        if (self.advise) adviseRows(v, idx);
          if (idx.len < 512) {
++            // a decode window: few rows, all queued at once
++            if (self.advise) adviseRows(v, idx);
              var err: ?anyerror = null;
              decodeRange(v, idx, dim, out, &err);
-@@ -376,7 +425,7 @@ test "concurrent hot and conflicting Engram lookups equal direct decode, includi
+             if (err) |e| return e;
+             return;
+         }
+-        try self.workers.run(.{ .view = v, .ids = idx, .dim = dim, .out = out });
++        // batched decode windows: still small enough to queue whole; only long prompt scans use the bounded lanes
++        const whole = self.advise and idx.len <= full_advise_rows;
++        if (whole) adviseRows(v, idx);
++        try self.workers.run(.{ .view = v, .ids = idx, .dim = dim, .out = out, .ahead = if (self.advise and !whole) lane_ahead else 0 });
+     }
+ };
+ 
+@@ -260,11 +327,13 @@ const Workers = struct {
+         ids: []const i64,
+         dim: usize,
+         out: []u16,
++        // uncached rows each lane keeps queued ahead of the one it decodes (`decodeRangeAhead`)
++        ahead: usize = 0,
+ 
+         fn decode(job: Request, lane: usize, err: *?anyerror) void {
+             const lo = lane * job.ids.len / lanes;
+             const hi = (lane + 1) * job.ids.len / lanes;
+-            Fitq2Engram.decodeRange(job.view, job.ids[lo..hi], job.dim, job.out[lo * job.dim .. hi * job.dim], err);
++            Fitq2Engram.decodeRangeAhead(job.view, job.ids[lo..hi], job.dim, job.out[lo * job.dim .. hi * job.dim], err, job.ahead);
+         }
+     };
+ 
+@@ -376,7 +445,7 @@ test "concurrent hot and conflicting Engram lookups equal direct decode, includi
          .hi = 15,
          .streams = .{ .slice = &bytes },
          .scales = .{ .slice = &scales },
