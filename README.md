@@ -80,7 +80,7 @@ The `138.76 GiB` of Engram tables are memory-mapped from the checkpoint. With le
 | Read-ahead off | `0.40 s` | `0.72 s` | `0.98 s` | `1.77 s` | `10.64 s` | `22.80 s` | `44.08 s` |
 | Unpatched recipe | `0.48 s` | `0.72 s` | `2.39 s` | `11.43 s` | `22.95 s` | `45.64 s` | `126.67 s` |
 
-Up to `32K` the packed-row cache serves most prompt rows and the `madvise` calls cost about 10%; beyond that the read-ahead wins by 16–25%. The unpatched rows are the recipe without this patch on the same host (`40 GiB` container limit); its prose decode was `130.9 / 184.2 / 255.5 / 325.0 / 451.5`. Beyond `32K` prefill is still below the reference rig (it reached about `85k` reads/s of the device's `188k`, so the prompt-scan reads are not yet deep enough).
+Up to `32K` the packed-row cache serves most prompt rows and the `madvise` calls cost about 10%; beyond that the read-ahead wins by 16–25%. The unpatched rows are the recipe without this patch on the same host (`40 GiB` container limit); its prose decode was `130.9 / 184.2 / 255.5 / 325.0 / 451.5`. These cold runs were measured before the prompt-scan read-ahead was bounded (about `85k` reads/s of the device's `188k`); the bounded runs below reach `127–136k` reads/s.
 
 [Measured] Bounded prompt-scan read-ahead, same host, quiet (no other load), page cache warm from earlier runs (sparkDash reuses its prompts), 2 runs each. "Whole-window" is the earlier revision of this patch, which queued every row of a prompt at once:
 
