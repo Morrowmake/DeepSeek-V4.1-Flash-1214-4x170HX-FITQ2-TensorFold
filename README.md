@@ -72,8 +72,15 @@ The `138.76 GiB` of Engram tables are memory-mapped from the checkpoint. With le
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Read-ahead on (default) | `12,307` | `13,823` | `16,001` | `17,514` | **`7,755`** | **`6,844`** | **`6,783`** |
 | Read-ahead off | `14,118` | `13,381` | `18,968` | `19,724` | `6,225` | `5,778` | `5,962` |
+| Unpatched recipe | `11,953` | `14,045` | `7,304` | `2,905` | `2,874` | `2,881` | `2,072` |
 
-Up to `32K` the packed-row cache serves most prompt rows and the `madvise` calls cost about 10%; beyond that the read-ahead wins by 16–25%. Before the patch (the unpatched recipe on the same host, `40 GiB` container limit) prose decode was `130.9 / 184.2 / 255.5 / 325.0 / 451.5` and prefill fell to `2,904` at `32K` and `2,072 tok/s` at `256K`.
+| TTFT (cold prefill) | `4K` | `8K` | `16K` | `32K` | `64K` | `128K` | `256K` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Read-ahead on (default) | `0.41 s` | `0.67 s` | `1.10 s` | `1.95 s` | `8.53 s` | `19.23 s` | `38.72 s` |
+| Read-ahead off | `0.40 s` | `0.72 s` | `0.98 s` | `1.77 s` | `10.64 s` | `22.80 s` | `44.08 s` |
+| Unpatched recipe | `0.48 s` | `0.72 s` | `2.39 s` | `11.43 s` | `22.95 s` | `45.64 s` | `126.67 s` |
+
+Up to `32K` the packed-row cache serves most prompt rows and the `madvise` calls cost about 10%; beyond that the read-ahead wins by 16–25%. The unpatched rows are the recipe without this patch on the same host (`40 GiB` container limit); its prose decode was `130.9 / 184.2 / 255.5 / 325.0 / 451.5`. Beyond `32K` prefill is still below the reference rig (it reached about `85k` reads/s of the device's `188k`, so the prompt-scan reads are not yet deep enough).
 
 ## Configuration
 
