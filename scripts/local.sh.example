@@ -10,3 +10,4 @@
 : "${WKV_COMPACT:=1}"
 : "${EDIT_LEARNER:=1}"
 : "${DRAFT_DEPTH:=7}"       # 5, 6 or 7
+: "${VISION:=0}"            # Set 1 to enable --vision multimodal image input (+0.90 GiB on rank 0)

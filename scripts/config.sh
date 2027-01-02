@@ -11,6 +11,7 @@ if [[ -f scripts/local.sh ]]; then source scripts/local.sh; fi
 : "${DRAFT_1AG:=1}" "${ROWS_CAP:=16}"
 : "${CONTEXT:=524288}"
 : "${TOP_K:=0}" "${TOP_P:=1.0}" "${GUMBEL_DIRECT:=1}" "${MAX_TOKENS:=262144}" "${SESSION_RAM_MIB:=8192}"
+: "${VISION:=0}"
 : "${PREBUILT_DIR:=}"
 STATE=$ROOT/.runtime
 BASE=ccce693d0b2cdea2ee3de98cc8a8111e05cbcdf7
@@ -42,7 +43,7 @@ validate_config() {
   [[ $CONTEXT =~ ^[1-9][0-9]*$ ]] && ((CONTEXT >= 4096 && CONTEXT <= 1048576)) || die 'CONTEXT must be 4096..1048576.'
   [[ $MAX_TOKENS =~ ^[1-9][0-9]*$ ]] && ((MAX_TOKENS <= CONTEXT)) || die 'Invalid MAX_TOKENS.'
   [[ $SESSION_RAM_MIB =~ ^[1-9][0-9]*$ ]] || die 'Invalid SESSION_RAM_MIB.'
-  for option in CONCURRENT_DRAFT WKV_COMPACT EDIT_LEARNER GUMBEL_DIRECT DRAFT_1AG; do
+  for option in CONCURRENT_DRAFT WKV_COMPACT EDIT_LEARNER GUMBEL_DIRECT DRAFT_1AG VISION; do
     [[ ${!option} =~ ^[01]$ ]] || die "$option must be 0 or 1."
   done
 }
@@ -74,6 +75,7 @@ export TF_DSV41_GRAPHS=1 TF_DSV41_GRAPHS_MAX=128 TF_DSV41_GRAPH_MARKS=8 TF_DSV41
 export TF_DSV41_SAMPLING=1 TF_DSV41_GUMBEL_DIRECT=$GUMBEL_DIRECT
 export TF_DSV41_DEPTH=cost TF_DSV41_DRAFT_SKIP=1 TF_DSV41_CALIB=zig TF_DSV41_CALIB_CYCLE=6
 export TF_DSV41_CALIB_RECHECK=6 TF_DSV41_CALIB_REPS=7 TF_DSV41_CALIB_WARM=2 TF_EDIT_COPY_DRAFT=0
+export TF_DSV41_VISION=$VISION
 export MODEL_DIR API_KEY
 export SERVED_NAME=deepseek-v4.1-flash
 client_host=$HOST

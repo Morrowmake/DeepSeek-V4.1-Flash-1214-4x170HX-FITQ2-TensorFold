@@ -1,4 +1,4 @@
-From fd707787cfdeb7e42da4f6ec0d7689e64060aef0 Mon Sep 17 00:00:00 2001
+From 0908470b43e1eb4c9b19b1c15beb10babd0aea1b Mon Sep 17 00:00:00 2001
 From: Morrowmake <noreply@morrowmake.org>
 Date: Wed, 30 Dec 2026 22:59:01 +1100
 Subject: [PATCH] Support keyed INT8 shortlist drafting across T >= 0
@@ -43,7 +43,7 @@ Extend opt-in TF_DSV41_DRAFT_1AG INT8 shortlist rollouts with keyed Gumbel-Max s
  create mode 100644 zig/tests/cuda/deepseek_v41/dspark_shortlist.cu
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
-index 2260efdc..8d4fd3b5 100644
+index af564106..c26e9b45 100644
 --- a/docs/environment-names.md
 +++ b/docs/environment-names.md
 @@ -401,6 +401,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
@@ -465,10 +465,10 @@ index 36733661..02942422 100644
 +    .{ .name = "dsv41_glue dsv41_dspark_rollout", .usage = .{ .{ .regs = 64, .static = 8712, .bound = 512 }, .{ .regs = 64, .static = 8712, .bound = 512 }, .{ .regs = 64, .static = 8712, .bound = 512 }, .{ .regs = 88, .static = 8712, .bound = 512 }, .{ .regs = 88, .static = 8712, .bound = 512 } } },
  };
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index ea0ae0c7..cb3914c9 100644
+index de34c384..3f293d65 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
-@@ -426,6 +426,12 @@ pub const Model = struct {
+@@ -420,6 +420,12 @@ pub const Model = struct {
              b.sess = x;
          };
          if (slot_drafts) m.slot_pass = try dspark_slots.SlotPass.init(gpa, &m.f, m.pass.?, m.rows, m.slots, group);
@@ -1087,7 +1087,7 @@ index cd146abc..05074770 100644
          .{ .name = "TF_DSV41_FORMS_INPLACE", .default = false, .read = @import("forms_inplace.zig").enabled },
          .{ .name = "TF_DSV41_EX_STACKS", .default = false, .read = @import("ex_stacks.zig").enabled },
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4e6a1f61..e106d2c4 100644
+index 4b2e000f..0598577d 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -52,8 +52,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
@@ -1095,9 +1095,9 @@ index 4e6a1f61..e106d2c4 100644
          counts[@backingInt(group(r))] += 1;
      };
 -    try t.expectEqual([4]usize{ 110, 55, 35, 56 }, counts);
--    for ([_][]const u8{ "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
-+    try t.expectEqual([4]usize{ 111, 55, 35, 56 }, counts);
-+    for ([_][]const u8{ "TF_DSV41_DRAFT_1AG", "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
+-    for ([_][]const u8{ "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV", "TF_DSV41_VISION" }) |name| {
++    try t.expectEqual([4]usize{ 112, 55, 35, 56 }, counts);
++    for ([_][]const u8{ "TF_DSV41_DRAFT_1AG", "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV", "TF_DSV41_VISION" }) |name| {
          try t.expectEqual(e.Kind.flag, e.rule(name).kind);
          try check(name, "1", true);
          try check(name, "2", false);
@@ -1126,7 +1126,7 @@ index 9f5bb29d..70667e0f 100644
          .{ "TF_DSV41_PREFILL_CHUNK", "1024" },
          .{ "TF_DSV41_PF_OVERLAP", "2" },
 diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
-index 0d8a2716..70e0b503 100644
+index 2fbbaff9..5d6a5859 100644
 --- a/zig/src/platform/environment_deepseek.zig
 +++ b/zig/src/platform/environment_deepseek.zig
 @@ -29,6 +29,7 @@ fn Rules(comptime Rule: type) type {
@@ -1138,7 +1138,7 @@ index 0d8a2716..70e0b503 100644
              .{ .name = "TF_DSV41_DRAFT_OVERLAP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial)" },
              .{ .name = "TF_DSV41_DRAFT_CAPTURE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 captures each new draft pass key, default on with DSPARK_CONC_K and off otherwise, blank disables)" },
 diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
-index fd7ccef4..00fcda29 100644
+index b518dfde..e75f98c9 100644
 --- a/zig/src/platform/environment_deepseek_test.zig
 +++ b/zig/src/platform/environment_deepseek_test.zig
 @@ -49,6 +49,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
@@ -1999,3 +1999,6 @@ index 00000000..b50fe886
 +    return 0;
 +}
 +#endif
+-- 
+2.54.0 (Apple Git-157)
+

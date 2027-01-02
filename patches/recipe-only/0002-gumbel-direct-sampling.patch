@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 1a59b72804b02b6acdd4b508da4648048aecfeac Mon Sep 17 00:00:00 2001
 From: Morrowmake <noreply@morrowmake.org>
 Date: Wed, 30 Dec 2026 09:30:00 +1100
 Subject: [PATCH] Add opt-in direct on-GPU Gumbel-Max full-vocabulary sampling
@@ -9,8 +9,21 @@ device choice directly and only fall back to whole-row host gathering
 for exceptional or invalid rows. Unset (default) preserves the existing
 shadow-verification path unchanged.
 ---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ docs/profiles.md                              |   2 +-
+ zig/src/core/profile.zig                      |   2 +
+ zig/src/core/profile_test.zig                 |   1 +
+ .../deepseek_v41/env_startup_test.zig         |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/sampling_proposal.zig        |  35 ++-
+ .../deepseek_v41/sampling_proposal_test.zig   | 262 ++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/platform/environment_test.zig         |   1 +
+ 11 files changed, 299 insertions(+), 10 deletions(-)
+
 diff --git a/docs/environment-names.md b/docs/environment-names.md
-index 7bffe6ee..2260efdc 100644
+index 51d3100b..af564106 100644
 --- a/docs/environment-names.md
 +++ b/docs/environment-names.md
 @@ -472,6 +472,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
@@ -91,17 +104,15 @@ index f9885c77..cd146abc 100644
          .{ .name = "TF_DSV41_EX_STACKS", .default = false, .read = @import("ex_stacks.zig").enabled },
          .{ .name = "TF_DSV41_STREAM_LAZY", .default = false, .read = @import("longpf.zig").lazyEnv },
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index a0a70fe2..312d67e9 100644
+index 938795dc..a236d0c4 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
-@@ -52,8 +52,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
-         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_DS_NON_BOS_GUARD") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+@@ -53,7 +53,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 109, 55, 35, 56 }, counts);
--    for ([_][]const u8{ "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
-+    try t.expectEqual([4]usize{ 110, 55, 35, 56 }, counts);
-+    for ([_][]const u8{ "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
+     try t.expectEqual([4]usize{ 110, 55, 35, 56 }, counts);
+-    for ([_][]const u8{ "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV", "TF_DSV41_VISION" }) |name| {
++    for ([_][]const u8{ "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV", "TF_DSV41_VISION" }) |name| {
          try t.expectEqual(e.Kind.flag, e.rule(name).kind);
          try check(name, "1", true);
          try check(name, "2", false);
@@ -482,3 +493,6 @@ index fe88bbce..4d0173f0 100644
          try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_COPY_DRAFTER", raw));
      }
      try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2027-01-02
+
+- Add native CUDA DeepSeek-V4.1 vision tower and opt-in `--vision` multimodal serving (`VISION=1`, `patches/upstream/0006-deepseek-v41-cuda-vision.patch`): 32-layer ViT + 3×3 pixel-unshuffle aligner loaded on rank 0 (`+0.90 GiB` VRAM, supporting both BF16/FP8 and FITQ 2.0 `fq6`/`plain8`/`exact` vision weights), `bias_vl` MoE router bias across all 4 ranks, multi-image prompts, and image-aware prefix caching with collision and mid-image resume guards.
+
 ## 2026-12-31
 
 - Default per-request context to `524,288` (`512K`, configurable up to `1,048,576` via `CONTEXT`), raise default CUDA row-graph cache cap to `128`, and cache checkpoint verification (`.runtime/verified`) separately from `CONTEXT`/recipe signatures so changing `CONTEXT` skips re-hashing unchanged shards.

@@ -73,6 +73,7 @@ The default endpoint binds to loopback. Set `API_KEY` before changing `HOST` to 
 | `WKV_COMPACT` | `1` | Reuse complete histories during prefill |
 | `MAX_TOKENS` | `262144` | Default per-request completion cap |
 | `SESSION_RAM_MIB` | `8192` | Host session KV cache budget per rank (`32 GiB` total across 4 ranks) |
+| `VISION` | `0` | Set `1` to enable native CUDA `--vision` multimodal image input (`+0.90 GiB` on rank 0; PNG built-in, pinned `libjpeg-turbo 3.1.4.1` and `libwebp 1.6.0` bundled in the Docker image) |
 
 The profile uses devices `0,1,2,3` in PCI bus order, a `524,288`-token (`512K`) default per-request context limit (configurable up to `1,048,576` via `CONTEXT`), 16 slots and **3,145,728 pooled KV tokens**. The pool is shared across slots. Independent long prompts compete for that capacity.
 

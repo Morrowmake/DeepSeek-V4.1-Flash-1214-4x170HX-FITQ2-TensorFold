@@ -1,4 +1,4 @@
-From 16ed353a93a6acc884c91045ea002d395f7c6ea3 Mon Sep 17 00:00:00 2001
+From 16d7a49da751569cc675c276f877258f3271ac2b Mon Sep 17 00:00:00 2001
 From: Morrowmake <noreply@morrowmake.org>
 Date: Wed, 30 Dec 2026 22:59:01 +1100
 Subject: [PATCH] Add adaptive concurrent drafting across 1 to 16 streams
@@ -682,7 +682,7 @@ index 6efa0a99..a18a3f44 100644
          try x.staged.?.synchronize(); // the accept's copy back (not the passes)
          const h: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, x.hscr.?.bytes[0 .. 8 * scr_len]));
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 312d67e9..4e6a1f61 100644
+index a236d0c4..4b2e000f 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -320,7 +320,7 @@ const Concurrent = struct {
@@ -695,10 +695,10 @@ index 312d67e9..4e6a1f61 100644
      }
      var count: usize = 0;
 diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
-index 124e4398..f05eebe2 100644
+index e89ccea4..027d7566 100644
 --- a/zig/src/families/deepseek_v41/serve_engine.zig
 +++ b/zig/src/families/deepseek_v41/serve_engine.zig
-@@ -177,7 +177,10 @@ pub const Served = struct {
+@@ -172,7 +172,10 @@ pub const Served = struct {
          s.nd = .{};
          // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
          const knobs = calib_env.Knobs.fromEnv();
@@ -710,7 +710,7 @@ index 124e4398..f05eebe2 100644
          var cal = try calib_env.load(gpa, io, knobs, want, 64);
          defer if (cal.path) |p| gpa.free(p);
          if (cal.source == .measure) {
-@@ -226,7 +229,7 @@ pub const Served = struct {
+@@ -221,7 +224,7 @@ pub const Served = struct {
          s.arena = std.heap.ArenaAllocator.init(gpa);
          errdefer s.arena.deinit();
          const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
@@ -719,7 +719,7 @@ index 124e4398..f05eebe2 100644
          errdefer s.cfg.deinit(gpa);
          if (m.f.opts.format == .fitq2 and m.pass != null) {
              const dense = @import("fitq2_dense.zig");
-@@ -243,7 +246,7 @@ pub const Served = struct {
+@@ -238,7 +241,7 @@ pub const Served = struct {
              std.log.info("dsv41 FITQ: up to {d} copied tokens per draft window", .{s.cfg.copy_cap.?});
          }
          errdefer if (s.x.pld) |codec| codec.encoder.destroy();
@@ -729,7 +729,7 @@ index 124e4398..f05eebe2 100644
          s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
          // the depth policy as booted (the reference's "DSpark on (depth ...)"): what a check reads from the log
 diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
-index 038874c3..0d8a2716 100644
+index 2f8b8f33..2fbbaff9 100644
 --- a/zig/src/platform/environment_deepseek.zig
 +++ b/zig/src/platform/environment_deepseek.zig
 @@ -26,9 +26,9 @@ fn Rules(comptime Rule: type) type {
@@ -745,3 +745,6 @@ index 038874c3..0d8a2716 100644
              .{ .name = "TF_DSV41_DRAFT_CHAIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 runs the draft chain on the device; unset or blank: host chain)" },
              .{ .name = "TF_DSV41_DRAFT_OVERLAP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial)" },
              .{ .name = "TF_DSV41_DRAFT_CAPTURE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 captures each new draft pass key, default on with DSPARK_CONC_K and off otherwise, blank disables)" },
+-- 
+2.54.0 (Apple Git-157)
+

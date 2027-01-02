@@ -1,0 +1,3601 @@
+From f87f6602c11273430a339c182e1fdfcd75c4b4ef Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Sat, 2 Jan 2027 17:50:52 +1100
+Subject: [PATCH] family(dsv41): native CUDA vision tower and --vision serving
+
+---
+ docs/environment-names.md                     |   1 +
+ zig/build/dsv41_serve.zig                     |   2 +
+ zig/build/dsv41_units.zig                     |   1 +
+ zig/kernels/cuda/deepseek_v41/vision.cu       | 288 +++++++++++
+ zig/src/families/deepseek_v41/cuda_model.zig  |  25 +-
+ zig/src/families/deepseek_v41/cuda_stage.zig  |   2 +-
+ zig/src/families/deepseek_v41/cuda_test.zig   |   3 +-
+ .../deepseek_v41/cuda_vision_boot.zig         |  79 +++
+ .../deepseek_v41/cuda_vision_gpu_test.zig     | 450 ++++++++++++++++++
+ .../deepseek_v41/cuda_vision_host_test.zig    |  54 +++
+ .../deepseek_v41/cuda_vision_rows.zig         | 213 +++++++++
+ .../deepseek_v41/cuda_vision_tower.zig        | 222 +++++++++
+ .../deepseek_v41/cuda_vision_weights.zig      | 439 +++++++++++++++++
+ .../families/deepseek_v41/engine_hooks.zig    |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ .../families/deepseek_v41/forward_prefill.zig |   6 +
+ .../deepseek_v41/forward_prefill_finish.zig   |   6 +-
+ zig/src/families/deepseek_v41/image_opts.zig  |   3 +-
+ zig/src/families/deepseek_v41/kernels.zig     |  15 +-
+ .../families/deepseek_v41/kernels_vision.zig  | 183 +++++++
+ .../families/deepseek_v41/kv_pool_auto.zig    |   3 +-
+ zig/src/families/deepseek_v41/named.zig       |   1 +
+ zig/src/families/deepseek_v41/names.zig       |   6 +
+ zig/src/families/deepseek_v41/plan.zig        |   3 +-
+ zig/src/families/deepseek_v41/plan_fitq2.zig  |   2 +-
+ .../families/deepseek_v41/plan_release.zig    |   2 +-
+ zig/src/families/deepseek_v41/serve_cli.zig   |   9 +-
+ .../families/deepseek_v41/serve_engine.zig    |  32 +-
+ .../families/deepseek_v41/serve_vision.zig    |  93 ++++
+ zig/src/families/deepseek_v41/target.zig      | 107 ++---
+ .../families/deepseek_v41/target_vision.zig   | 148 ++++++
+ .../families/deepseek_v41/vision_config.zig   | 155 ++++++
+ zig/src/families/deepseek_v41/vision_prep.zig | 157 ++++++
+ .../families/deepseek_v41/vision_prepare.zig  | 119 +++++
+ .../families/deepseek_v41/zero3_prefill.zig   |   2 +-
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   1 +
+ zig/tests/cuda/contract_deepseek_images.zig   |   1 +
+ 38 files changed, 2732 insertions(+), 107 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/vision.cu
+ create mode 100644 zig/src/families/deepseek_v41/cuda_vision_boot.zig
+ create mode 100644 zig/src/families/deepseek_v41/cuda_vision_gpu_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/cuda_vision_host_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/cuda_vision_rows.zig
+ create mode 100644 zig/src/families/deepseek_v41/cuda_vision_tower.zig
+ create mode 100644 zig/src/families/deepseek_v41/cuda_vision_weights.zig
+ create mode 100644 zig/src/families/deepseek_v41/kernels_vision.zig
+ create mode 100644 zig/src/families/deepseek_v41/serve_vision.zig
+ create mode 100644 zig/src/families/deepseek_v41/target_vision.zig
+ create mode 100644 zig/src/families/deepseek_v41/vision_config.zig
+ create mode 100644 zig/src/families/deepseek_v41/vision_prep.zig
+ create mode 100644 zig/src/families/deepseek_v41/vision_prepare.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 7a1f20c3..c66228c3 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -573,6 +573,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ROUND_GRAPH_HEAD` | tool, test | other |
+ | `TF_DSV41_ROUND_PROF` | tool, test | logs |
+ | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
++| `TF_DSV41_VISION` | release, tool, test | loads |
+ | `TF_KV_COMPRESS_LOSSLESS` | release, tool, test | other |
+ | `TF_NEMOCHONK_MOE_COMPACT` | release, tool | other |
+ 
+diff --git a/zig/build/dsv41_serve.zig b/zig/build/dsv41_serve.zig
+index 21da3464..044c0997 100644
+--- a/zig/build/dsv41_serve.zig
++++ b/zig/build/dsv41_serve.zig
+@@ -16,6 +16,8 @@ pub fn install(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+     step.dependOn(&b.addInstallArtifact(tool, .{}).step);
+     const engine = family.assemble(b, target, optimize, "serve_engine.zig", cuda, dk);
+     step.dependOn(&b.addInstallArtifact(@import("dsv41_draft.zig").serverOn(b, target, optimize, engine), .{}).step);
++    const vtest = b.addExecutable(.{ .name = "tf-dsv41-vision-test", .root_module = family.assemble(b, target, optimize, "cuda_vision_gpu_test.zig", cuda, dk) });
++    b.step("dsv41-vision-test", "Install tf-dsv41-vision-test GPU contract runner").dependOn(&b.addInstallArtifact(vtest, .{}).step);
+ }
+ 
+ /// Release root module for Linux CUDA tensorfold-dsv41 (`cuda_fatbins == null` omits images for compile checks).
+diff --git a/zig/build/dsv41_units.zig b/zig/build/dsv41_units.zig
+index e5345a70..850eaf17 100644
+--- a/zig/build/dsv41_units.zig
++++ b/zig/build/dsv41_units.zig
+@@ -36,6 +36,7 @@ pub const units = [_]cuda_build.Kernel{
+     .{ .name = "dsv41_native_gemm", .src = "deepseek_v41/native_gemm", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } }, // native prefill EXL3 GEMM
+     .{ .name = "dsv41_native_misc", .src = "deepseek_v41/native_misc", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } }, // native mHC / prune / chain
+     .{ .name = "dsv41_fitq2_glue", .src = "deepseek_v41/fitq2_glue", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } }, // FITQ 2.0 MoE glue + DSpark BF16
++    .{ .name = "dsv41_vision", .src = "deepseek_v41/vision", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } }, // ViT tower + multimodal prefill glue
+ };
+ 
+ /// Optional images: the keyed sampler (TF_DSV41_SAMPLING) and two-tile linears (TF_DSV41_LIN2); empty, they refuse.
+diff --git a/zig/kernels/cuda/deepseek_v41/vision.cu b/zig/kernels/cuda/deepseek_v41/vision.cu
+new file mode 100644
+index 00000000..e8e1ff32
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/vision.cu
+@@ -0,0 +1,288 @@
++// DeepSeek-V4.1 CUDA vision tower and multimodal prefill glue kernels (sm_80+, --fmad=false).
++#include <cuda_bf16.h>
++#include <math.h>
++#include <stdint.h>
++
++#ifndef TF_CTL
++#define TF_CTL 0 // Planted contract controls 1..7; 0 is the production kernel.
++#endif
++
++static __device__ __forceinline__ float bf_to_f32(__nv_bfloat16 v) {
++  return __bfloat162float(v);
++}
++
++static __device__ __forceinline__ __nv_bfloat16 f32_to_bf(float v) {
++  return __float2bfloat16_rn(v);
++}
++
++static __device__ __forceinline__ float bf_round(float v) {
++  return bf_to_f32(f32_to_bf(v));
++}
++
++// RMSNorm: X [rows, dim] bf16, W [dim] fp32 -> Y [rows, dim] bf16. One block of 256 threads per row.
++extern "C" __global__ void tf_dsv41_vis_rmsnorm(
++    const __nv_bfloat16* __restrict__ X,
++    const float* __restrict__ W,
++    __nv_bfloat16* __restrict__ Y,
++    uint32_t rows,
++    uint32_t dim,
++    float eps) {
++  const uint32_t row = blockIdx.x;
++  if (row >= rows) return;
++  const uint32_t tid = threadIdx.x;
++  const __nv_bfloat16* xp = X + (uint64_t)row * dim;
++  __nv_bfloat16* yp = Y + (uint64_t)row * dim;
++
++  float ss = 0.0f;
++  for (uint32_t j = tid; j < dim; j += blockDim.x) {
++    const float v = bf_to_f32(xp[j]);
++    ss += v * v;
++  }
++  for (int mask = 16; mask > 0; mask >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, mask);
++  __shared__ float warp_sum[8];
++  const uint32_t warp = tid >> 5;
++  if ((tid & 31u) == 0) warp_sum[warp] = ss;
++  __syncthreads();
++  float total = 0.0f;
++  if (tid < 8u) {
++    total = warp_sum[tid];
++    for (int mask = 4; mask > 0; mask >>= 1) total += __shfl_xor_sync(0x000000ffu, total, mask);
++    if (tid == 0) warp_sum[0] = rsqrtf(total / (float)dim + eps);
++  }
++  __syncthreads();
++  const float inv = warp_sum[0];
++  for (uint32_t j = tid; j < dim; j += blockDim.x) {
++    const float w = (TF_CTL == 7) ? 1.0f : W[j];
++    yp[j] = f32_to_bf(bf_to_f32(xp[j]) * inv * w);
++  }
++}
++
++// Linear epilogue: fp32 ACC [rows, n] -> +bias (bf16), optional GELU, optional +RES (bf16) -> Y (bf16).
++extern "C" __global__ void tf_dsv41_vis_epi(
++    const float* __restrict__ ACC,
++    const __nv_bfloat16* __restrict__ BIAS,
++    const __nv_bfloat16* __restrict__ RES,
++    __nv_bfloat16* __restrict__ Y,
++    uint32_t rows,
++    uint32_t n,
++    uint32_t gelu,
++    uint32_t has_bias,
++    uint32_t has_res) {
++  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  if (col >= n || row >= rows) return;
++  const uint64_t at = (uint64_t)row * n + col;
++  float v = ACC[at];
++  if (has_bias != 0 && TF_CTL != 1) v = v + bf_to_f32(BIAS[col]);
++  float z = bf_round(v);
++  if (gelu != 0) z = bf_round(0.5f * z * (1.0f + erff(z * 0.70710678118654752f)));
++  if (has_res != 0) z = bf_round(bf_to_f32(RES[at]) + z);
++  Y[at] = f32_to_bf(z);
++}
++
++// QKV epilogue + 2D RoPE on Q and K: ACC [rows, 3*D] fp32 + BIAS -> QKV [rows, 3*D] bf16.
++extern "C" __global__ void tf_dsv41_vis_qkv(
++    const float* __restrict__ ACC,
++    const __nv_bfloat16* __restrict__ BIAS,
++    const float2* __restrict__ CS,
++    __nv_bfloat16* __restrict__ QKV,
++    uint32_t rows,
++    uint32_t heads,
++    uint32_t hd) {
++  const uint32_t half_hd = hd >> 1;
++  const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  const uint32_t hz = blockIdx.z;
++  if (j >= half_hd || row >= rows || hz >= 3u * heads) return;
++  const uint32_t part = hz / heads;
++  const uint32_t head = hz % heads;
++  const uint32_t D = heads * hd;
++  const uint32_t c1 = part * D + head * hd + j;
++  const uint64_t at = (uint64_t)row * 3u * D + c1;
++  const float x1 = bf_round(ACC[at] + bf_to_f32(BIAS[c1]));
++  const float x2 = bf_round(ACC[at + half_hd] + bf_to_f32(BIAS[c1 + half_hd]));
++  if (part == 2u) {
++    QKV[at] = f32_to_bf(x1);
++    QKV[at + half_hd] = f32_to_bf(x2);
++    return;
++  }
++  const float2 raw = CS[(uint64_t)row * half_hd + j];
++  const float c = (TF_CTL == 2) ? raw.y : raw.x;
++  const float s = (TF_CTL == 2) ? raw.x : raw.y;
++  QKV[at] = f32_to_bf(x1 * c - x2 * s);
++  QKV[at + half_hd] = f32_to_bf(x2 * c + x1 * s);
++}
++
++// Full bidirectional ViT attention (hd = 64): one warp (32 threads) per (query row, head).
++extern "C" __global__ void tf_dsv41_vis_attn(
++    const __nv_bfloat16* __restrict__ QKV,
++    __nv_bfloat16* __restrict__ O,
++    uint32_t n,
++    uint32_t heads,
++    float scale) {
++  const uint32_t qrow = blockIdx.x;
++  const uint32_t head = blockIdx.y;
++  const uint32_t lane = threadIdx.x;
++  if (qrow >= n || head >= heads) return;
++  const uint32_t D = heads * 64u;
++  const uint64_t stride = (uint64_t)3u * D;
++  const __nv_bfloat16* qp = QKV + (uint64_t)qrow * stride + head * 64u;
++  float q[64];
++  #pragma unroll
++  for (uint32_t d = 0; d < 64u; ++d) q[d] = bf_to_f32(qp[d]);
++
++  float m = -3.0e38f;
++  float l = 0.0f;
++  float acc0 = 0.0f;
++  float acc1 = 0.0f;
++  for (uint32_t j0 = 0; j0 < n; j0 += 32u) {
++    const uint32_t j = j0 + lane;
++    float s = -3.0e38f;
++    if (j < n) {
++      const __nv_bfloat16* kp = QKV + (uint64_t)j * stride + D + head * 64u;
++      float t = 0.0f;
++      #pragma unroll
++      for (uint32_t d = 0; d < 64u; ++d) t = t + q[d] * bf_to_f32(kp[d]);
++      s = t * scale;
++    }
++    float smax = s;
++    for (int mask = 16; mask > 0; mask >>= 1) smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, mask));
++    const float mn = fmaxf(m, smax);
++    const float alpha = expf(m - mn);
++    const float p = (j < n) ? expf(s - (TF_CTL == 3 ? 0.0f : mn)) : 0.0f;
++    float psum = p;
++    for (int mask = 16; mask > 0; mask >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, mask);
++    l = l * alpha + psum;
++    acc0 = acc0 * alpha;
++    acc1 = acc1 * alpha;
++    const uint32_t cnt = (n - j0 < 32u) ? (n - j0) : 32u;
++    for (uint32_t jj = 0; jj < cnt; ++jj) {
++      const float pj = __shfl_sync(0xffffffffu, p, (int)jj);
++      const __nv_bfloat16* vp = QKV + (uint64_t)(j0 + jj) * stride + 2u * D + head * 64u + 2u * lane;
++      acc0 = acc0 + pj * bf_to_f32(vp[0]);
++      acc1 = acc1 + pj * bf_to_f32(vp[1]);
++    }
++    m = mn;
++  }
++  __nv_bfloat16* op = O + (uint64_t)qrow * D + head * 64u + 2u * lane;
++  op[0] = f32_to_bf(acc0 / l);
++  op[1] = f32_to_bf(acc1 / l);
++}
++
++// ViT MLP SwiGLU: ACC [rows, 2*inter] fp32 -> Y [rows, inter] bf16: silu(bf16(gate)) * bf16(up).
++extern "C" __global__ void tf_dsv41_vis_swiglu(
++    const float* __restrict__ ACC,
++    __nv_bfloat16* __restrict__ Y,
++    uint32_t rows,
++    uint32_t inter) {
++  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  if (col >= inter || row >= rows) return;
++  const uint64_t at = (uint64_t)row * 2u * inter + col;
++  const float gt = bf_round(ACC[at + (TF_CTL == 4 ? inter : 0u)]);
++  const float up = bf_round(ACC[at + (TF_CTL == 4 ? 0u : inter)]);
++  const float s = bf_round(gt / (1.0f + expf(-gt)));
++  Y[(uint64_t)row * inter + col] = f32_to_bf(s * up);
++}
++
++// Aligner 3x3 pixel-unshuffle unfold with zero padding: X [nh*nw, dim] -> Y [lh*lw, dim*r*r] bf16.
++extern "C" __global__ void tf_dsv41_vis_unshuffle(
++    const __nv_bfloat16* __restrict__ X,
++    __nv_bfloat16* __restrict__ Y,
++    uint32_t nh,
++    uint32_t nw,
++    uint32_t lh,
++    uint32_t lw,
++    uint32_t dim,
++    uint32_t r) {
++  const uint32_t rr = r * r;
++  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  if (col >= dim * rr || row >= lh * lw) return;
++  const uint32_t c = col / rr;
++  const uint32_t k = col % rr;
++  const uint32_t rd = (TF_CTL == 5) ? (r + 1u) : r;
++  const uint32_t py = (row / lw) * r + k / rd;
++  const uint32_t px = (row % lw) * r + k % rd;
++  const bool in = (py < nh) && (px < nw);
++  Y[(uint64_t)row * dim * rr + col] = in ? X[((uint64_t)py * nw + px) * dim + c] : f32_to_bf(0.0f);
++}
++
++// Rank-0 embed send buffer fill: writes feature row (SRC >= 0) or delimiter (-1/-2/-3) into ROWS [rows, dim].
++extern "C" __global__ void tf_dsv41_vis_fill(
++    const __nv_bfloat16* __restrict__ FEAT,
++    const __nv_bfloat16* __restrict__ DELIM,
++    const int32_t* __restrict__ SRC,
++    __nv_bfloat16* __restrict__ ROWS,
++    uint32_t rows,
++    uint32_t dim) {
++  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  if (col >= dim || row >= rows) return;
++  const int32_t s = SRC[row];
++  if (s <= -4) return;
++  const uint32_t di = (TF_CTL == 6) ? (((uint32_t)(-1 - s) + 1u) % 3u) : (uint32_t)(-1 - s);
++  ROWS[(uint64_t)row * dim + col] = (s >= 0) ? FEAT[(uint64_t)s * dim + col] : DELIM[(uint64_t)di * dim + col];
++}
++
++// Engram keep mask: 0.0f for image positions (id >= vbase), 1.0f for text positions.
++extern "C" __global__ void tf_dsv41_vis_keep(
++    const uint32_t* __restrict__ IDS,
++    float* __restrict__ KEEP,
++    uint32_t rows,
++    uint32_t vbase) {
++  const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
++  if (row >= rows) return;
++  KEEP[row] = (IDS[row] >= vbase) ? 0.0f : 1.0f;
++}
++
++// Splits X [rows, dim] bf16 into image rows XI (MAP[r] >= 0) and text rows XT (MAP[r] < 0).
++extern "C" __global__ void tf_dsv41_vis_split_bf16(
++    const __nv_bfloat16* __restrict__ X,
++    __nv_bfloat16* __restrict__ XI,
++    __nv_bfloat16* __restrict__ XT,
++    const int32_t* __restrict__ MAP,
++    uint32_t rows,
++    uint32_t dim) {
++  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  if (col >= dim || row >= rows) return;
++  const int32_t m = MAP[row];
++  const __nv_bfloat16 v = X[(uint64_t)row * dim + col];
++  if (m >= 0) {
++    XI[(uint64_t)m * dim + col] = v;
++  } else {
++    const uint32_t tr = (uint32_t)(-1 - m);
++    XT[(uint64_t)tr * dim + col] = v;
++  }
++}
++
++// Merges image MoE partials PI and text partials PT back into OUT [rows, dim] bf16 using MAP.
++extern "C" __global__ void tf_dsv41_vis_merge_bf16(
++    const __nv_bfloat16* __restrict__ PI,
++    const __nv_bfloat16* __restrict__ PT,
++    __nv_bfloat16* __restrict__ OUT,
++    const int32_t* __restrict__ MAP,
++    uint32_t rows,
++    uint32_t dim) {
++  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  if (col >= dim || row >= rows) return;
++  const int32_t m = MAP[row];
++  OUT[(uint64_t)row * dim + col] = (m >= 0) ? PI[(uint64_t)m * dim + col] : PT[(uint64_t)(-1 - m) * dim + col];
++}
++
++// Merges image MoE partials PI and text partials PT back into OUT [rows, dim] fp32 using MAP.
++extern "C" __global__ void tf_dsv41_vis_merge_f32(
++    const float* __restrict__ PI,
++    const float* __restrict__ PT,
++    float* __restrict__ OUT,
++    const int32_t* __restrict__ MAP,
++    uint32_t rows,
++    uint32_t dim) {
++  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t row = blockIdx.y;
++  if (col >= dim || row >= rows) return;
++  const int32_t m = MAP[row];
++  OUT[(uint64_t)row * dim + col] = (m >= 0) ? PI[(uint64_t)m * dim + col] : PT[(uint64_t)(-1 - m) * dim + col];
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index ea0ae0c7..de34c384 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -62,6 +62,7 @@ pub const Options = struct {
+     /// TP=1 or TP=2 front stage (layers 0..31 + embedding, CED prefill + graphed decode) feeding a Metal tail
+     front_stage: bool = false,
+     place: ?@import("rank_place.zig").Place = null, // Rank flags; null reads the TP environment.
++    vision_enabled: bool = false,
+ };
+ pub const frontStageEnv = cuda_stage.frontStageEnv;
+ /// TF_DSV41_LAYERS=<lo>-<hi>: load a backbone prefix; null loads every layer.
+@@ -128,6 +129,7 @@ pub const Model = struct {
+     grammar: ?*gg.Masks = null,
+     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
+     l2pf: ?*l2pf_mod.L2pf = null,
++    vision: ?*@import("cuda_vision_boot.zig").Runtime = null,
+     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
+     pub fn draftPass(m: *Model) ?iface.Pass {
+         if (m.slot_pass) |x| return x.pass();
+@@ -155,19 +157,6 @@ pub const Model = struct {
+         m.io = io;
+         m.progress = .{ .io = io };
+         const stall_ns = try @import("env_validate.zig").stallTimeoutNs();
+-        // gpa.create applies no field defaults: optional parts start null so close() never frees garbage
+-        m.pass = null;
+-        m.l2pf = null;
+-        m.sessions = null;
+-        m.slots = 1;
+-        m.slot_set = null;
+-        m.rows = null;
+-        m.slot_pass = null;
+-        m.sampler = null;
+-        m.grammar = null;
+-        m.dev_arena = null;
+-        m.supervisor = null;
+-        m.carve = null;
+         m.arena = std.heap.ArenaAllocator.init(gpa);
+         errdefer if (!keep_owner) m.arena.deinit();
+         const a = m.arena.allocator();
+@@ -189,6 +178,7 @@ pub const Model = struct {
+         }
+         m.tcfg.family_settings = try @import("serve_tp_settings.zig").append(a, m.tcfg.family_settings, pk.env);
+         if (try @import("env_validate.zig").nonBosGuard()) m.tcfg.family_settings = try std.fmt.allocPrint(a, "{s};TF_DS_NON_BOS_GUARD=1", .{m.tcfg.family_settings});
++        m.tcfg.family_settings = try @import("cuda_vision_boot.zig").appendTpSetting(a, m.tcfg.family_settings, o.vision_enabled);
+         try cuda_stage.validateTp(o, m.tcfg.rank, m.tcfg.world);
+         m.driver = try cuda.Driver.open();
+         errdefer if (!keep_owner) m.driver.close();
+@@ -344,6 +334,9 @@ pub const Model = struct {
+         cuda_stage.configureForward(&m.f, backbone, o);
+         try @import("serve_knobs_apply.zig").applyFor(&m.f, a, io, m.tcfg.rank, o.own_prefill);
+         try @import("ssd_expert_cuda.zig").attach(&m.f, &ssd_state);
++        m.f.images = o.vision_enabled;
++        m.f.image_bias = o.vision_enabled;
++        m.vision = try @import("cuda_vision_boot.zig").open(gpa, io, &m.driver, m.stream, &m.kernels, &m.pack, pack_dir, m.cfg.hidden, m.cfg.format == .fitq2, m.tcfg.rank, o.vision_enabled);
+         const env_ctx = try contextEnv();
+         try kv_auto.bootSetup(m, gpa, io, assets, asset_names.rope, env_ctx, o, ex_on, fi_on, lazy_on, world, comm, &tr);
+         if (m.f.opts.repl_attn) {
+@@ -413,6 +406,7 @@ pub const Model = struct {
+         }
+         tr.step("engram host and sessions", cuda.usage(false));
+         m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = m.f.planned_rows, .own_prefill = o.own_prefill, .sessions = m.sessions };
++        if (m.vision) |vr| m.gt.vis.tower = &vr.tower;
+         // TF_DSV41_PROMPT_TAIL: the prompt's last token as the first decode row
+         m.gt.prompt_tail = try @import("serve_knobs.zig").promptTail(&@import("serve_knobs.zig").env);
+         try pf.refuseUnsupported(&m.f, o.own_prefill, m.gt.prompt_tail);
+@@ -520,6 +514,11 @@ pub const Model = struct {
+             p.deinit();
+             gpa.destroy(p);
+         }
++        m.gt.vis.deinit(gpa);
++        if (m.vision) |vr| {
++            vr.deinit();
++            m.vision = null;
++        }
+         m.runner.deinit();
+         m.aot.deinit();
+         if (m.f.fitq2_engram) |e| {
+diff --git a/zig/src/families/deepseek_v41/cuda_stage.zig b/zig/src/families/deepseek_v41/cuda_stage.zig
+index 2987ec12..5b1e6dec 100644
+--- a/zig/src/families/deepseek_v41/cuda_stage.zig
++++ b/zig/src/families/deepseek_v41/cuda_stage.zig
+@@ -48,7 +48,7 @@ pub fn buildPlan(gpa: std.mem.Allocator, cfg: *const Config, pack: *const Pack,
+     if (repl and isStaged(o)) return error.UnsupportedCudaStage;
+     if (o.stage_rank) |which| return plan.buildStage(gpa, cfg, pack, which);
+     if (o.front_stage) return plan.buildFrontTp(gpa, cfg, pack, rank, world, float_linear);
+-    return plan.build(gpa, cfg, pack, .{ .rank = rank, .world = world, .blocks = blocks, .top = true, .dspark = o.drafts, .float_linear = float_linear, .repl_attn = repl });
++    return plan.build(gpa, cfg, pack, .{ .rank = rank, .world = world, .blocks = blocks, .top = true, .dspark = o.drafts, .float_linear = float_linear, .repl_attn = repl, .image_bias = o.vision_enabled });
+ }
+ 
+ pub fn configureForward(f: anytype, backbone: []const u32, o: anytype) void {
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index 00c751a2..c1521e05 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -27,5 +27,6 @@ test {
+     std.testing.refAllDecls(@import("ssd_expert_graph.zig").CudaPiecewiseEngine);
+     _ = @import("launch_bounds_test.zig");
+     _ = @import("native_dispatch.zig");
+-    inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.native, dk.native.Functions, dk.native.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
++    _ = @import("cuda_vision_host_test.zig");
++    inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.native, dk.native.Functions, dk.native.Ops, dk.vision_mod, dk.vision_mod.Functions, dk.vision_mod.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/cuda_vision_boot.zig b/zig/src/families/deepseek_v41/cuda_vision_boot.zig
+new file mode 100644
+index 00000000..ef657b04
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_vision_boot.zig
+@@ -0,0 +1,79 @@
++//! Boot-time rank-0 vision tower loader and TP bootstrap agreement helper for DeepSeek-V4.1 CUDA.
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const Pack = @import("pack.zig").Pack;
++const vision = @import("vision_config.zig");
++const vw = @import("cuda_vision_weights.zig");
++const vt = @import("cuda_vision_tower.zig");
++
++/// Rank-0 vision runtime owned by `cuda_model.Model`.
++pub const Runtime = struct {
++    gpa: std.mem.Allocator,
++    cfg: vision.Config,
++    weights: vw.Weights,
++    tower: vt.Tower,
++
++    pub fn deinit(rt: *Runtime) void {
++        rt.tower.deinit();
++        rt.weights.deinit();
++        const gpa = rt.gpa;
++        gpa.destroy(rt);
++    }
++};
++
++/// Reads `TF_DSV41_VISION` (default false) for standalone follower CLI runs.
++pub fn visionEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_VISION", false);
++}
++
++/// Appends canonical `TF_DSV41_VISION=1` to TP bootstrap agreement settings when vision is enabled.
++pub fn appendTpSetting(a: std.mem.Allocator, previous: []const u8, enabled: bool) ![]const u8 {
++    if (!enabled) return previous;
++    if (previous.len == 0) return "TF_DSV41_VISION=1";
++    return std.fmt.allocPrint(a, "{s};TF_DSV41_VISION=1", .{previous});
++}
++
++/// Opens rank-0 vision weights + tower when `enabled` is true; followers validate config and return null.
++pub fn open(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    stream: cuda.Stream,
++    kernels: *const dk.Kernels,
++    pack: *const Pack,
++    dir: []const u8,
++    out_dim: u32,
++    is_fitq2: bool,
++    rank: u32,
++    enabled: bool,
++) !?*Runtime {
++    if (!enabled) return null;
++    const cfg = (try vision.Config.readDir(gpa, io, dir, out_dim)) orelse return error.VisionWithoutTower;
++    if (rank != 0) return null;
++    if (!vw.Weights.present(pack)) return error.MissingVisionTensor;
++    const rt = try gpa.create(Runtime);
++    errdefer gpa.destroy(rt);
++    rt.gpa = gpa;
++    rt.cfg = cfg;
++    const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++    rt.weights = try vw.Weights.load(gpa, io, d, pack, cfg, is_fitq2);
++    errdefer rt.weights.deinit();
++    rt.tower = try vt.Tower.init(gpa, d, stream, kernels, &rt.weights);
++    const ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++    std.log.scoped(.dsv41).info(
++        "dsv41 vision: loaded {d}-layer ViT + {d}x{d} aligner ({d:.2} GiB) in {d:.0} ms",
++        .{ cfg.layers, cfg.ratio, cfg.ratio, @as(f64, @floatFromInt(rt.weights.arena.len)) / (1 << 30), ms },
++    );
++    return rt;
++}
++
++test "cuda_vision_boot: TP setting preserves default digest when off and appends when on" {
++    const a = std.testing.allocator;
++    try std.testing.expectEqualStrings("", try appendTpSetting(a, "", false));
++    try std.testing.expectEqualStrings("TF_DSV41_PREFILL=replay", try appendTpSetting(a, "TF_DSV41_PREFILL=replay", false));
++    try std.testing.expectEqualStrings("TF_DSV41_VISION=1", try appendTpSetting(a, "", true));
++    const joined = try appendTpSetting(a, "TF_DSV41_PREFILL=replay", true);
++    defer a.free(joined);
++    try std.testing.expectEqualStrings("TF_DSV41_PREFILL=replay;TF_DSV41_VISION=1", joined);
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_vision_gpu_test.zig b/zig/src/families/deepseek_v41/cuda_vision_gpu_test.zig
+new file mode 100644
+index 00000000..c43689ce
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_vision_gpu_test.zig
+@@ -0,0 +1,450 @@
++//! GPU contract and parity harness for DeepSeek-V4.1 CUDA vision kernels, loader, and tower.
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const Pack = @import("pack.zig").Pack;
++const vision = @import("vision_config.zig");
++const prep = @import("vision_prep.zig");
++const vision_prepare = @import("vision_prepare.zig");
++const vw = @import("cuda_vision_weights.zig");
++const vt = @import("cuda_vision_tower.zig");
++
++extern "c" fn erf(f64) f64;
++
++fn bfToF32(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++fn bfVal(v: f32) f32 {
++    return bfToF32(prep.bf16Round(v));
++}
++
++fn maxAbsDiffBf16(a: []const u16, b: []const u16) f32 {
++    var m: f32 = 0;
++    for (a, b) |x, y| m = @max(m, @abs(bfToF32(x) - bfToF32(y)));
++    return m;
++}
++
++fn maxAbsDiffF32(a: []const f32, b: []const f32) f32 {
++    var m: f32 = 0;
++    for (a, b) |x, y| m = @max(m, @abs(x - y));
++    return m;
++}
++
++fn checkKernels(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, vops: dk.vision_mod.Ops, label: []const u8) !bool {
++    var ok = true;
++    // 1. RMSNorm: rows=4, dim=128
++    {
++        const rows: u32 = 4;
++        const dim: u32 = 128;
++        const eps: f32 = 1e-6;
++        const x = try gpa.alloc(u16, rows * dim);
++        defer gpa.free(x);
++        const w = try gpa.alloc(f32, dim);
++        defer gpa.free(w);
++        const ref = try gpa.alloc(u16, rows * dim);
++        defer gpa.free(ref);
++        const got = try gpa.alloc(u16, rows * dim);
++        defer gpa.free(got);
++        for (0..dim) |j| w[j] = 0.75 + 0.01 * @as(f32, @floatFromInt(j % 17));
++        for (0..rows) |r| {
++            var ss: f64 = 0;
++            for (0..dim) |j| {
++                const v = bfVal(@as(f32, @floatFromInt(@as(i32, @intCast((r * 31 + j * 7) % 29)) - 14)) * 0.25);
++                x[r * dim + j] = prep.bf16Round(v);
++                ss += @as(f64, v) * @as(f64, v);
++            }
++            const inv: f64 = 1.0 / @sqrt(ss / @as(f64, dim) + eps);
++            for (0..dim) |j| ref[r * dim + j] = prep.bf16Round(@floatCast(@as(f64, bfToF32(x[r * dim + j])) * inv * w[j]));
++        }
++        var dx = try cuda.DeviceBuffer.alloc(d, rows * dim * 2);
++        defer dx.free();
++        var dw = try cuda.DeviceBuffer.alloc(d, dim * 4);
++        defer dw.free();
++        var dy = try cuda.DeviceBuffer.alloc(d, rows * dim * 2);
++        defer dy.free();
++        try dx.upload(0, std.mem.sliceAsBytes(x));
++        try dw.upload(0, std.mem.sliceAsBytes(w));
++        try vops.rmsnorm(dx.ptr, dw.ptr, dy.ptr, rows, dim, eps);
++        try stream.synchronize();
++        try dy.download(0, std.mem.sliceAsBytes(got));
++        const err = maxAbsDiffBf16(ref, got);
++        if (err > 1e-2) {
++            std.debug.print("[{s}] FAIL rmsnorm max_err={d:.6}\n", .{ label, err });
++            ok = false;
++        }
++    }
++    // 2. Epilogue (bias + GELU + residual)
++    {
++        const rows: u32 = 4;
++        const n: u32 = 64;
++        const acc = try gpa.alloc(f32, rows * n);
++        defer gpa.free(acc);
++        const bias = try gpa.alloc(u16, n);
++        defer gpa.free(bias);
++        const res = try gpa.alloc(u16, rows * n);
++        defer gpa.free(res);
++        const ref = try gpa.alloc(u16, rows * n);
++        defer gpa.free(ref);
++        const got = try gpa.alloc(u16, rows * n);
++        defer gpa.free(got);
++        for (0..n) |j| bias[j] = prep.bf16Round(0.2 + 0.03 * @as(f32, @floatFromInt(j % 11)));
++        for (0..rows * n) |i| {
++            acc[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.2;
++            res[i] = prep.bf16Round(@as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.15);
++            const v = bfVal(acc[i] + bfToF32(bias[i % n]));
++            const erf_v: f32 = @floatCast(erf(@as(f64, v) * 0.70710678118654752));
++            const g = bfVal(0.5 * v * (1.0 + erf_v));
++            ref[i] = prep.bf16Round(bfToF32(res[i]) + g);
++        }
++        var d_acc = try cuda.DeviceBuffer.alloc(d, rows * n * 4);
++        defer d_acc.free();
++        var d_bias = try cuda.DeviceBuffer.alloc(d, n * 2);
++        defer d_bias.free();
++        var d_res = try cuda.DeviceBuffer.alloc(d, rows * n * 2);
++        defer d_res.free();
++        var d_y = try cuda.DeviceBuffer.alloc(d, rows * n * 2);
++        defer d_y.free();
++        try d_acc.upload(0, std.mem.sliceAsBytes(acc));
++        try d_bias.upload(0, std.mem.sliceAsBytes(bias));
++        try d_res.upload(0, std.mem.sliceAsBytes(res));
++        try vops.epilogue(d_acc.ptr, d_bias.ptr, d_res.ptr, d_y.ptr, rows, n, true, true, true);
++        try stream.synchronize();
++        try d_y.download(0, std.mem.sliceAsBytes(got));
++        const err = maxAbsDiffBf16(ref, got);
++        if (err > 2e-2) {
++            std.debug.print("[{s}] FAIL epilogue max_err={d:.6}\n", .{ label, err });
++            ok = false;
++        }
++    }
++    // 3. QKV + 2D RoPE & 4. Full Attention (48 rows exercises multi-tile online softmax)
++    {
++        const nh: u32 = 6;
++        const nw: u32 = 8;
++        const rows: u32 = nh * nw;
++        const heads: u32 = 2;
++        const hd: u32 = 64;
++        const D: u32 = heads * hd;
++        const acc = try gpa.alloc(f32, rows * 3 * D);
++        defer gpa.free(acc);
++        const bias = try gpa.alloc(u16, 3 * D);
++        defer gpa.free(bias);
++        const cs = try gpa.alloc([2]f32, rows * (hd / 2));
++        defer gpa.free(cs);
++        vision.ropeTable(cs, nh, nw, hd, 10000);
++        for (0..3 * D) |j| bias[j] = prep.bf16Round(0.05 * @as(f32, @floatFromInt(@as(i32, @intCast(j % 9)) - 4)));
++        for (0..rows * 3 * D) |i| acc[i] = 0.25 * @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 19)) - 9));
++
++        const qkv_ref = try gpa.alloc(u16, rows * 3 * D);
++        defer gpa.free(qkv_ref);
++        const half = hd / 2;
++        for (0..rows) |r| for (0..3) |part| for (0..heads) |h| for (0..half) |j| {
++            const c1 = part * D + h * hd + j;
++            const at = r * 3 * D + c1;
++            const x1 = bfVal(acc[at] + bfToF32(bias[c1]));
++            const x2 = bfVal(acc[at + half] + bfToF32(bias[c1 + half]));
++            if (part == 2) {
++                qkv_ref[at] = prep.bf16Round(x1);
++                qkv_ref[at + half] = prep.bf16Round(x2);
++            } else {
++                const pair = cs[r * half + j];
++                qkv_ref[at] = prep.bf16Round(x1 * pair[0] - x2 * pair[1]);
++                qkv_ref[at + half] = prep.bf16Round(x2 * pair[0] + x1 * pair[1]);
++            }
++        };
++
++        var d_acc = try cuda.DeviceBuffer.alloc(d, acc.len * 4);
++        defer d_acc.free();
++        var d_bias = try cuda.DeviceBuffer.alloc(d, bias.len * 2);
++        defer d_bias.free();
++        var d_cs = try cuda.DeviceBuffer.alloc(d, cs.len * 8);
++        defer d_cs.free();
++        var d_qkv = try cuda.DeviceBuffer.alloc(d, qkv_ref.len * 2);
++        defer d_qkv.free();
++        try d_acc.upload(0, std.mem.sliceAsBytes(acc));
++        try d_bias.upload(0, std.mem.sliceAsBytes(bias));
++        try d_cs.upload(0, std.mem.sliceAsBytes(cs));
++        try vops.qkv(d_acc.ptr, d_bias.ptr, d_cs.ptr, d_qkv.ptr, rows, heads, hd);
++        try stream.synchronize();
++        const qkv_got = try gpa.alloc(u16, qkv_ref.len);
++        defer gpa.free(qkv_got);
++        try d_qkv.download(0, std.mem.sliceAsBytes(qkv_got));
++        const qkv_err = maxAbsDiffBf16(qkv_ref, qkv_got);
++        if (qkv_err > 1e-2) {
++            std.debug.print("[{s}] FAIL qkv max_err={d:.6}\n", .{ label, qkv_err });
++            ok = false;
++        }
++
++        // Full attention reference (FP64)
++        const attn_ref = try gpa.alloc(u16, rows * D);
++        defer gpa.free(attn_ref);
++        const attn_got = try gpa.alloc(u16, rows * D);
++        defer gpa.free(attn_got);
++        for (0..rows) |qr| for (0..heads) |h| {
++            var scores: [64]f64 = undefined;
++            var smax: f64 = -1e30;
++            for (0..rows) |kr| {
++                var dot: f64 = 0;
++                for (0..hd) |dd| {
++                    dot += @as(f64, bfToF32(qkv_ref[qr * 3 * D + h * hd + dd])) *
++                        @as(f64, bfToF32(qkv_ref[kr * 3 * D + D + h * hd + dd]));
++                }
++                scores[kr] = dot * 0.125;
++                smax = @max(smax, scores[kr]);
++            }
++            var sum: f64 = 0;
++            for (0..rows) |kr| {
++                scores[kr] = @exp(scores[kr] - smax);
++                sum += scores[kr];
++            }
++            for (0..hd) |dd| {
++                var acc_v: f64 = 0;
++                for (0..rows) |kr| acc_v += (scores[kr] / sum) * @as(f64, bfToF32(qkv_ref[kr * 3 * D + 2 * D + h * hd + dd]));
++                attn_ref[qr * D + h * hd + dd] = prep.bf16Round(@floatCast(acc_v));
++            }
++        };
++        var d_o = try cuda.DeviceBuffer.alloc(d, rows * D * 2);
++        defer d_o.free();
++        try vops.attention(d_qkv.ptr, d_o.ptr, rows, heads);
++        try stream.synchronize();
++        try d_o.download(0, std.mem.sliceAsBytes(attn_got));
++        const attn_err = maxAbsDiffBf16(attn_ref, attn_got);
++        if (attn_err > 1e-2) {
++            std.debug.print("[{s}] FAIL attn max_err={d:.6}\n", .{ label, attn_err });
++            ok = false;
++        }
++    }
++    // 5. SwiGLU
++    {
++        const rows: u32 = 4;
++        const inter: u32 = 64;
++        const acc = try gpa.alloc(f32, rows * 2 * inter);
++        defer gpa.free(acc);
++        const ref = try gpa.alloc(u16, rows * inter);
++        defer gpa.free(ref);
++        const got = try gpa.alloc(u16, rows * inter);
++        defer gpa.free(got);
++        for (0..rows) |r| for (0..inter) |c| {
++            const gt_in = @as(f32, @floatFromInt(@as(i32, @intCast((r * 7 + c * 3) % 21)) - 10)) * 0.25;
++            const up_in = @as(f32, @floatFromInt(@as(i32, @intCast((r * 5 + c * 11) % 17)) - 8)) * 0.2;
++            acc[r * 2 * inter + c] = gt_in;
++            acc[r * 2 * inter + inter + c] = up_in;
++            const gt = bfVal(gt_in);
++            const up = bfVal(up_in);
++            const s = bfVal(gt / (1.0 + @exp(-gt)));
++            ref[r * inter + c] = prep.bf16Round(s * up);
++        };
++        var d_acc = try cuda.DeviceBuffer.alloc(d, acc.len * 4);
++        defer d_acc.free();
++        var d_y = try cuda.DeviceBuffer.alloc(d, ref.len * 2);
++        defer d_y.free();
++        try d_acc.upload(0, std.mem.sliceAsBytes(acc));
++        try vops.swiglu(d_acc.ptr, d_y.ptr, rows, inter);
++        try stream.synchronize();
++        try d_y.download(0, std.mem.sliceAsBytes(got));
++        const err = maxAbsDiffBf16(ref, got);
++        if (err > 1e-2) {
++            std.debug.print("[{s}] FAIL swiglu max_err={d:.6}\n", .{ label, err });
++            ok = false;
++        }
++    }
++    // 6. Unshuffle (nh=5, nw=4, r=3 -> lh=2, lw=2, dim=16)
++    {
++        const nh: u32 = 5;
++        const nw: u32 = 4;
++        const r_val: u32 = 3;
++        const dim: u32 = 16;
++        const lh: u32 = 2;
++        const lw: u32 = 2;
++        const rr = r_val * r_val;
++        const x = try gpa.alloc(u16, nh * nw * dim);
++        defer gpa.free(x);
++        const ref = try gpa.alloc(u16, lh * lw * dim * rr);
++        defer gpa.free(ref);
++        const got = try gpa.alloc(u16, lh * lw * dim * rr);
++        defer gpa.free(got);
++        for (0..x.len) |i| x[i] = prep.bf16Round(@as(f32, @floatFromInt(i % 97)) * 0.1 + 0.5);
++        for (0..lh * lw) |row| for (0..dim * rr) |col| {
++            const c = col / rr;
++            const k = col % rr;
++            const py = (row / lw) * r_val + k / r_val;
++            const px = (row % lw) * r_val + k % r_val;
++            ref[row * dim * rr + col] = if (py < nh and px < nw) x[(py * nw + px) * dim + c] else 0;
++        };
++        var d_x = try cuda.DeviceBuffer.alloc(d, x.len * 2);
++        defer d_x.free();
++        var d_y = try cuda.DeviceBuffer.alloc(d, ref.len * 2);
++        defer d_y.free();
++        try d_x.upload(0, std.mem.sliceAsBytes(x));
++        try vops.unshuffle(d_x.ptr, d_y.ptr, nh, nw, dim, r_val);
++        try stream.synchronize();
++        try d_y.download(0, std.mem.sliceAsBytes(got));
++        if (!std.mem.eql(u16, ref, got)) {
++            std.debug.print("[{s}] FAIL unshuffle bit mismatch\n", .{label});
++            ok = false;
++        }
++    }
++    // 7. Fill, Keep, Split, Merge (bf16 & f32)
++    {
++        const rows: u32 = 6;
++        const dim: u32 = 32;
++        const feat = try gpa.alloc(u16, 2 * dim);
++        defer gpa.free(feat);
++        const delim = try gpa.alloc(u16, 3 * dim);
++        defer gpa.free(delim);
++        const out_init = try gpa.alloc(u16, rows * dim);
++        defer gpa.free(out_init);
++        const got_fill = try gpa.alloc(u16, rows * dim);
++        defer gpa.free(got_fill);
++        for (0..feat.len) |i| feat[i] = prep.bf16Round(10.0 + @as(f32, @floatFromInt(i)));
++        for (0..delim.len) |i| delim[i] = prep.bf16Round(-1.0 - @as(f32, @floatFromInt(i / dim)));
++        for (0..out_init.len) |i| out_init[i] = prep.bf16Round(99.0);
++        const src = [_]i32{ -4, -1, 0, -3, 1, -2 };
++        var d_feat = try cuda.DeviceBuffer.alloc(d, feat.len * 2);
++        defer d_feat.free();
++        var d_delim = try cuda.DeviceBuffer.alloc(d, delim.len * 2);
++        defer d_delim.free();
++        var d_src = try cuda.DeviceBuffer.alloc(d, src.len * 4);
++        defer d_src.free();
++        var d_rows = try cuda.DeviceBuffer.alloc(d, out_init.len * 2);
++        defer d_rows.free();
++        try d_feat.upload(0, std.mem.sliceAsBytes(feat));
++        try d_delim.upload(0, std.mem.sliceAsBytes(delim));
++        try d_src.upload(0, std.mem.sliceAsBytes(&src));
++        try d_rows.upload(0, std.mem.sliceAsBytes(out_init));
++        try vops.fill(d_feat.ptr, d_delim.ptr, d_src.ptr, d_rows.ptr, rows, dim);
++        try stream.synchronize();
++        try d_rows.download(0, std.mem.sliceAsBytes(got_fill));
++        for (0..rows) |r| {
++            const want_slice = switch (src[r]) {
++                -4 => out_init[r * dim ..][0..dim],
++                -1 => delim[0..dim],
++                -2 => delim[dim .. 2 * dim],
++                -3 => delim[2 * dim .. 3 * dim],
++                else => |idx| feat[@as(usize, @intCast(idx)) * dim ..][0..dim],
++            };
++            if (!std.mem.eql(u16, want_slice, got_fill[r * dim ..][0..dim])) {
++                std.debug.print("[{s}] FAIL fill row {d}\n", .{ label, r });
++                ok = false;
++                break;
++            }
++        }
++        // Keep + Split + Merge roundtrip (bf16 & f32)
++        const ids = [_]u32{ 5, prep.vbase + 1, prep.vbase + 2, 9, prep.vbase + 3, 11 };
++        const map = [_]i32{ -1, 0, 1, -2, 2, -3 };
++        var d_ids = try cuda.DeviceBuffer.alloc(d, ids.len * 4);
++        defer d_ids.free();
++        var d_keep = try cuda.DeviceBuffer.alloc(d, ids.len * 4);
++        defer d_keep.free();
++        try d_ids.upload(0, std.mem.sliceAsBytes(&ids));
++        try vops.keep(d_ids.ptr, d_keep.ptr, rows, prep.vbase);
++        var keep_got: [6]f32 = undefined;
++        try stream.synchronize();
++        try d_keep.download(0, std.mem.sliceAsBytes(&keep_got));
++        const keep_want = [_]f32{ 1, 0, 0, 1, 0, 1 };
++        if (maxAbsDiffF32(&keep_want, &keep_got) != 0) {
++            std.debug.print("[{s}] FAIL keep\n", .{label});
++            ok = false;
++        }
++        var d_map = try cuda.DeviceBuffer.alloc(d, map.len * 4);
++        defer d_map.free();
++        var d_xi = try cuda.DeviceBuffer.alloc(d, 3 * dim * 2);
++        defer d_xi.free();
++        var d_xt = try cuda.DeviceBuffer.alloc(d, 3 * dim * 2);
++        defer d_xt.free();
++        var d_rt = try cuda.DeviceBuffer.alloc(d, rows * dim * 2);
++        defer d_rt.free();
++        try d_map.upload(0, std.mem.sliceAsBytes(&map));
++        try vops.splitBf16(d_rows.ptr, d_xi.ptr, d_xt.ptr, d_map.ptr, rows, dim);
++        try vops.mergeBf16(d_xi.ptr, d_xt.ptr, d_rt.ptr, d_map.ptr, rows, dim);
++        try stream.synchronize();
++        const rt_got = try gpa.alloc(u16, rows * dim);
++        defer gpa.free(rt_got);
++        try d_rt.download(0, std.mem.sliceAsBytes(rt_got));
++        if (!std.mem.eql(u16, got_fill, rt_got)) {
++            std.debug.print("[{s}] FAIL split/merge bf16 roundtrip\n", .{label});
++            ok = false;
++        }
++    }
++    return ok;
++}
++
++/// Optional real-checkpoint parity mode: `tf-dsv41-vision-test --model DIR --png FILE --out-f32 FILE`.
++fn runModelDump(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, kernels: *const dk.Kernels, model_dir: []const u8, png_path: []const u8, out_path: []const u8) !void {
++    const cfg = (try vision.Config.readDir(gpa, io, model_dir, 5120)) orelse return error.VisionWithoutTower;
++    var pack = try Pack.open(gpa, io, model_dir);
++    defer pack.deinit();
++    const manifest_path = try std.fs.path.join(gpa, &.{ model_dir, "fitq_manifest.json" });
++    defer gpa.free(manifest_path);
++    const is_fitq2 = blk: {
++        std.Io.Dir.cwd().access(io, manifest_path, .{}) catch break :blk false;
++        break :blk true;
++    };
++    var w = try vw.Weights.load(gpa, io, d, &pack, cfg, is_fitq2);
++    defer w.deinit();
++    var tower = try vt.Tower.init(gpa, d, stream, kernels, &w);
++    defer tower.deinit();
++    const png_bytes = try std.Io.Dir.cwd().readFileAlloc(io, png_path, gpa, .limited(64 << 20));
++    defer gpa.free(png_bytes);
++    const prepared = try vision_prepare.prepare(io, gpa, png_bytes, cfg.max_tokens, cfg);
++    defer gpa.free(prepared.pixels);
++    const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++    try tower.run(prepared.pixels, prepared.gh, prepared.gw, .{});
++    try stream.synchronize();
++    const ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++    const tokens = tower.tokensOf(prepared.gh, prepared.gw);
++    const out_u16 = try gpa.alloc(u16, @as(usize, tokens) * cfg.out_dim);
++    defer gpa.free(out_u16);
++    const out_buf: cuda.DeviceBuffer = .{ .d = d, .ptr = tower.output(), .len = out_u16.len * 2 };
++    try out_buf.download(0, std.mem.sliceAsBytes(out_u16));
++    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = std.mem.sliceAsBytes(out_u16) });
++    std.debug.print("PASS real-model ViT+aligner: grid={d}x{d} tokens={d} out_dim={d} fitq2={} time={d:.2}ms wrote={s}\n", .{ prepared.gh, prepared.gw, tokens, cfg.out_dim, is_fitq2, ms, out_path });
++}
++
++pub fn main(init: std.process.Init) !void {
++    const gpa = init.gpa;
++    const io = init.io;
++    var model_dir: ?[]const u8 = null;
++    var png_path: ?[]const u8 = null;
++    var out_path: ?[]const u8 = null;
++    var ctl_cubin: ?[]const u8 = null;
++    var args = try init.minimal.args.iterateAllocator(gpa);
++    defer args.deinit();
++    _ = args.next();
++    while (args.next()) |arg| {
++        if (std.mem.eql(u8, arg, "--model")) model_dir = args.next() else if (std.mem.eql(u8, arg, "--png")) png_path = args.next() else if (std.mem.eql(u8, arg, "--out")) out_path = args.next() else if (std.mem.eql(u8, arg, "--ctl-cubin")) ctl_cubin = args.next();
++    }
++
++    var driver = try cuda.Driver.open();
++    defer driver.close();
++    var ctx = try cuda.Context.init(&driver, 0);
++    defer ctx.deinit();
++    var stream = try cuda.Stream.init(&driver, true);
++    defer stream.deinit();
++    var kernels = try dk.Kernels.load(&ctx);
++    defer kernels.deinit();
++
++    if (ctl_cubin) |path| {
++        const img = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20));
++        defer gpa.free(img);
++        var mod = try cuda.Module.load(&driver, img);
++        defer mod.unload();
++        const fns = try dk.vision_mod.Functions.resolve(mod);
++        const passed = try checkKernels(gpa, &driver, stream, .{ .f = &fns, .s = stream }, path);
++        if (passed) {
++            std.debug.print("FAIL planted control {s} unexpectedly PASSED\n", .{path});
++            std.process.exit(1);
++        }
++        std.debug.print("PASS planted control {s} caught RED\n", .{path});
++        return;
++    }
++
++    if (!try checkKernels(gpa, &driver, stream, kernels.visionOps(stream), "prod")) {
++        std.process.exit(1);
++    }
++    std.debug.print("PASS prod vision kernels (rmsnorm, epi, qkv, attn, swiglu, unshuffle, fill, keep, split, merge)\n", .{});
++
++    if (model_dir) |mdir| {
++        try runModelDump(gpa, io, &driver, stream, &kernels, mdir, png_path orelse return error.MissingPng, out_path orelse return error.MissingOut);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_vision_host_test.zig b/zig/src/families/deepseek_v41/cuda_vision_host_test.zig
+new file mode 100644
+index 00000000..fe36abd5
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_vision_host_test.zig
+@@ -0,0 +1,54 @@
++//! Host unit tests for DeepSeek-V4.1 CUDA vision config, prep, plan admission, and target guards.
++const std = @import("std");
++const Config = @import("config.zig").Config;
++const names = @import("names.zig");
++const Pack = @import("pack.zig").Pack;
++const plan = @import("plan.zig");
++
++test {
++    _ = @import("vision_config.zig");
++    _ = @import("vision_prep.zig");
++    _ = @import("vision_prepare.zig");
++    _ = @import("cuda_vision_rows.zig");
++    _ = @import("cuda_vision_boot.zig");
++    _ = @import("serve_vision.zig");
++    _ = @import("target_vision.zig");
++    std.testing.refAllDecls(@import("cuda_vision_weights.zig"));
++    std.testing.refAllDecls(@import("cuda_vision_tower.zig"));
++}
++
++test "cuda vision: image_bias plans ffn.gate.bias_vl on backbone layers only and leaves off path unchanged" {
++    const t = std.testing;
++    const c: Config = .{};
++    const off_b = try names.blockNativesWith(&c, 0, false);
++    const on_b = try names.blockNativesWith(&c, 0, true);
++    const on_mtp = try names.blockNativesWith(&c, c.layers, true);
++    const hasBiasVl = struct {
++        fn check(list: names.Natives) bool {
++            for (list.items()) |s| if (std.mem.eql(u8, s.suffix, "ffn.gate.bias_vl")) return true;
++            return false;
++        }
++    }.check;
++    try t.expect(!hasBiasVl(off_b));
++    try t.expect(hasBiasVl(on_b));
++    try t.expect(!hasBiasVl(on_mtp));
++
++    const a = t.allocator;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    var p = Pack.init(a);
++    defer p.deinit();
++    const count = c.expertsOf(0).count;
++    const bytes = 4 * @as(u64, count);
++    const hdr = try std.fmt.allocPrint(a, "{{\"layers.0.ffn.gate.bias_vl\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{ count, bytes });
++    defer a.free(hdr);
++    try p.addHeader("bias.safetensors", hdr, bytes);
++    var b: plan.Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 0, .world = 1, .image_bias = true } };
++    var spec: ?names.NativeSpec = null;
++    for (on_b.items()) |s| if (std.mem.eql(u8, s.suffix, "ffn.gate.bias_vl")) {
++        spec = s;
++    };
++    const planned = try b.native("layers.0.ffn.gate.bias_vl", spec.?);
++    try t.expectEqual(bytes, planned.bytes);
++    try t.expect(b.used.contains("layers.0.ffn.gate.bias_vl"));
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_vision_rows.zig b/zig/src/families/deepseek_v41/cuda_vision_rows.zig
+new file mode 100644
+index 00000000..6604eded
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_vision_rows.zig
+@@ -0,0 +1,213 @@
++//! Per-prompt CUDA vision rows (rank 0) and `forward_hooks.Vision` callbacks (all TP ranks).
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const fwd = @import("forward.zig");
++const hooks = @import("forward_hooks.zig");
++const pf = @import("forward_prefill.zig");
++const image_opts = @import("image_opts.zig");
++const prep = @import("vision_prep.zig");
++const vt = @import("cuda_vision_tower.zig");
++
++pub const Image = lanes.stream.Image;
++
++/// Encoded image features for one active prompt on rank 0, keyed by virtual token id.
++pub const Rows = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    vops: @import("dsv41_kernels").vision_mod.Ops,
++    feat: cuda.DeviceBuffer,
++    delims: u64,
++    dim: u32,
++    vid_src: std.AutoHashMapUnmanaged(u32, i32) = .empty,
++    src_host: std.ArrayList(i32) = .empty,
++    src_dev: ?cuda.DeviceBuffer = null,
++
++    pub fn deinit(r: *Rows) void {
++        if (r.src_dev) |*b| b.free();
++        r.src_host.deinit(r.gpa);
++        r.vid_src.deinit(r.gpa);
++        r.feat.free();
++        r.* = undefined;
++    }
++
++    /// Runs every image reaching past `from` through `tower` and builds a `vid -> src` lookup map.
++    pub fn build(gpa: std.mem.Allocator, tower: *vt.Tower, images: []const Image, prompt_len: usize, from: usize) !Rows {
++        const cfg = tower.w.cfg;
++        var active: std.ArrayList(Image) = .empty;
++        defer active.deinit(gpa);
++        var feat_rows: usize = 0;
++        var end: u64 = 0;
++        for (images) |im| {
++            const g = prep.llmGrid(im.gh, im.gw, cfg.ratio);
++            if (im.tokens != prep.spanTokens(g[0], g[1]) or im.at < end or @as(u64, im.at) + im.tokens > prompt_len) {
++                return error.BadImageSpan;
++            }
++            end = @as(u64, im.at) + im.tokens;
++            if (end > from) {
++                try active.append(gpa, im);
++                feat_rows += @as(usize, g[0]) * g[1];
++            }
++        }
++        const dim: usize = cfg.out_dim;
++        var feat = try cuda.DeviceBuffer.alloc(tower.d, @max(feat_rows * dim * 2, 256));
++        errdefer feat.free();
++        var vid_src: std.AutoHashMapUnmanaged(u32, i32) = .empty;
++        errdefer vid_src.deinit(gpa);
++
++        var row_base: u32 = 0;
++        for (active.items) |im| {
++            const g = prep.llmGrid(im.gh, im.gw, cfg.ratio);
++            try tower.run(im.pixels, im.gh, im.gw, .{});
++            const bytes = @as(usize, g[0]) * g[1] * dim * 2;
++            const dst = feat.ptr + @as(u64, row_base) * dim * 2;
++            try tower.d.check(tower.d.api.cuMemcpyDtoDAsync_v2(dst, tower.output(), bytes, tower.stream.handle), "cuMemcpyDtoDAsync");
++            for (0..im.tokens) |p| {
++                const v = prep.vid(im.hash, @intCast(p));
++                const k = prep.kindAt(@intCast(p), g[0], g[1]);
++                const src: i32 = switch (k[0]) {
++                    .start => -1,
++                    .end => -2,
++                    .newline => -3,
++                    .row => @intCast(row_base + k[1]),
++                };
++                try vid_src.put(gpa, v, src);
++            }
++            row_base += g[0] * g[1];
++        }
++        if (active.items.len > 0) try tower.stream.synchronize();
++        return .{
++            .gpa = gpa,
++            .d = tower.d,
++            .vops = tower.vops,
++            .feat = feat,
++            .delims = tower.w.delims,
++            .dim = cfg.out_dim,
++            .vid_src = vid_src,
++        };
++    }
++
++    /// Fills image rows of rank 0's `[ids.len, D]` bf16 `embed` send buffer before allReduce/allGather.
++    pub fn fillRows(r: *Rows, stream: cuda.Stream, ids: []const u32, rows_buf: u64, D: usize) !void {
++        if (ids.len == 0 or !image_opts.hasImage(ids)) return;
++        if (D != r.dim) return error.BadGlue;
++        try r.src_host.resize(r.gpa, ids.len);
++        for (ids, r.src_host.items) |id, *s| {
++            if (image_opts.isVid(id)) {
++                s.* = r.vid_src.get(id) orelse return error.MissingImageRow;
++            } else {
++                s.* = -4;
++            }
++        }
++        const need = @max(ids.len * 4, 256);
++        if (r.src_dev == null or r.src_dev.?.len < need) {
++            if (r.src_dev) |*b| b.free();
++            r.src_dev = null;
++            r.src_dev = try cuda.DeviceBuffer.alloc(r.d, need);
++        }
++        try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(r.src_dev.?.ptr, r.src_host.items.ptr, ids.len * 4, stream.handle), "cuMemcpyHtoDAsync");
++        var vops = r.vops;
++        vops.s = stream;
++        try vops.fill(r.feat.ptr, r.delims, r.src_dev.?.ptr, rows_buf, @intCast(ids.len), @intCast(D));
++        try stream.synchronize();
++    }
++};
++
++/// `forward_hooks.Vision` table installed by `engine_hooks.open`.
++pub const table: hooks.Vision = .{
++    .fill = fillFn,
++    .checkWindow = checkWindowFn,
++    .keep = keepFn,
++    .split = splitFn,
++};
++
++fn fillFn(v: *anyopaque, s: cuda.Stream, ids: []const u32, rows: u64, D: usize) anyerror!void {
++    const vr: *Rows = @ptrCast(@alignCast(v));
++    try vr.fillRows(s, ids, rows, D);
++}
++
++fn checkWindowFn(ids: []const u32) anyerror!void {
++    if (image_opts.hasImage(ids)) return error.ImageInDecodeWindow;
++}
++
++/// Computes `w.engram.keep` (`0.0f` for image rows, `1.0f` for text rows) on all TP ranks.
++fn keepFn(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call) anyerror!void {
++    if (c.args.len < 1) return error.BadGlue;
++    const dst_t = c.args[0].arg.t;
++    const n: usize = @intCast(dst_t.shape[0]);
++    if (n != f.ids.len) return error.BadGlue;
++    const vals = try f.gpa.alloc(f32, n);
++    defer f.gpa.free(vals);
++    for (f.ids, vals) |id, *v| v.* = if (image_opts.isVid(id)) 0.0 else 1.0;
++    try f.upload(try r.tensorAddr(dst_t), std.mem.sliceAsBytes(vals));
++}
++
++/// Executes `glue.image_split` (`merge == false`) or `glue.image_merge` (`merge == true`) on all TP ranks.
++fn splitFn(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call, merge: bool) anyerror!void {
++    if (c.args.len < 3) return error.BadGlue;
++    const n = f.ids.len;
++    if (n == 0) return;
++    const st = pf.state(f);
++    const map_ptr = try ensureMap(f, st, r);
++    const vops = r.kernels.visionOps(r.stream);
++    if (!merge) {
++        const x_t = c.args[0].arg.t;
++        const xi_t = c.args[1].arg.t;
++        const xt_t = c.args[2].arg.t;
++        const dim: u32 = @intCast(x_t.shape[1]);
++        const x_addr = try r.tensorAddr(x_t);
++        const xi_addr = try r.tensorAddr(xi_t);
++        const xt_addr: u64 = if (xt_t.role == .empty) 0 else try r.tensorAddr(xt_t);
++        return vops.splitBf16(x_addr, xi_addr, xt_addr, map_ptr, @intCast(n), dim);
++    }
++    const pi_t = c.args[0].arg.t;
++    const pt_t = c.args[1].arg.t;
++    const out_t = c.args[2].arg.t;
++    const dim: u32 = @intCast(out_t.shape[1]);
++    const pi_addr = try r.tensorAddr(pi_t);
++    const pt_addr: u64 = if (pt_t.role == .empty) 0 else try r.tensorAddr(pt_t);
++    const out_addr = try r.tensorAddr(out_t);
++    switch (out_t.dt) {
++        .bf16 => return vops.mergeBf16(pi_addr, pt_addr, out_addr, map_ptr, @intCast(n), dim),
++        .f32 => return vops.mergeF32(pi_addr, pt_addr, out_addr, map_ptr, @intCast(n), dim),
++        else => return error.BadGlue,
++    }
++}
++
++/// Builds and caches row-routing `map[i]` (`>= 0` image index, `< 0` `-1 - text index`) on `st.vis_map`.
++fn ensureMap(f: *fwd.Forward, st: *pf.State, r: *run.Runner) !u64 {
++    const n = f.ids.len;
++    const h = std.hash.Wyhash.hash(0x766d6170, std.mem.sliceAsBytes(f.ids));
++    if (st.vis_map) |b| if (st.vis_map_len == n and st.vis_map_hash == h) return b.ptr;
++    const map = try f.gpa.alloc(i32, n);
++    defer f.gpa.free(map);
++    var ni: i32 = 0;
++    var nt: i32 = 0;
++    for (f.ids, map) |id, *m| {
++        if (image_opts.isVid(id)) {
++            m.* = ni;
++            ni += 1;
++        } else {
++            m.* = -1 - nt;
++            nt += 1;
++        }
++    }
++    const need = @max(n * 4, 256);
++    if (st.vis_map == null or st.vis_map.?.len < need) {
++        if (st.vis_map) |*b| b.free();
++        st.vis_map = null;
++        st.vis_map = try cuda.DeviceBuffer.alloc(r.d, need);
++    }
++    try f.upload(st.vis_map.?.ptr, std.mem.sliceAsBytes(map));
++    st.vis_map_len = n;
++    st.vis_map_hash = h;
++    return st.vis_map.?.ptr;
++}
++
++test "cuda_vision_rows: checkWindow refuses any virtual id and accepts text ids" {
++    try checkWindowFn(&.{ 1, 2, 129264, prep.vbase - 1 });
++    try std.testing.expectError(error.ImageInDecodeWindow, checkWindowFn(&.{ 1, prep.vbase }));
++    try std.testing.expectError(error.ImageInDecodeWindow, checkWindowFn(&.{prep.vid(42, 0)}));
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_vision_tower.zig b/zig/src/families/deepseek_v41/cuda_vision_tower.zig
+new file mode 100644
+index 00000000..10a7f06b
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_vision_tower.zig
+@@ -0,0 +1,222 @@
++//! Rank-0 CUDA ViT + 3x3 aligner tower: BF16 patches in -> aligner rows (bf16 [tokens, out_dim]) out.
++const std = @import("std");
++const cuda = @import("cuda");
++const lt = cuda.cublaslt;
++const dk = @import("dsv41_kernels");
++const vision = @import("vision_config.zig");
++const prep = @import("vision_prep.zig");
++const vw = @import("cuda_vision_weights.zig");
++
++const lt_workspace_bytes: usize = 8 << 20;
++const scratch_align: usize = 256;
++
++/// Sub-run controls for unit parity tests (`blocks == null` runs all ViT blocks).
++pub const Run = struct { blocks: ?u32 = null, finish: bool = true };
++
++pub const Tower = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    stream: cuda.Stream,
++    vops: dk.vision_mod.Ops,
++    w: *const vw.Weights,
++    lt_lib: lt.Library,
++    lt_handle: lt.Handle,
++    lt_ws: cuda.DeviceBuffer,
++    lt_plans: std.AutoHashMapUnmanaged([3]u64, lt.Gemm) = .empty,
++    /// Growable scratch buffer for the largest image seen so far.
++    buf: ?cuda.DeviceBuffer = null,
++    cap_n: u32 = 0,
++    cap_t: u32 = 0,
++    cs: ?cuda.DeviceBuffer = null,
++    table: std.ArrayList([2]f32) = .empty,
++    pin_host: std.ArrayList(u16) = .empty,
++    refs: Refs = undefined,
++
++    const Refs = struct { pin: u64, x: u64, xn: u64, acc: u64, qkv: u64, o: u64, h: u64, u: u64, t: u64, out: u64 };
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, kernels: *const dk.Kernels, w: *const vw.Weights) !Tower {
++        var lt_lib = try lt.Library.open();
++        errdefer lt_lib.close();
++        const lt_handle = try lt.createHandle(&lt_lib);
++        errdefer _ = lt_lib.api.cublasLtDestroy(lt_handle);
++        var lt_ws = try cuda.DeviceBuffer.alloc(d, lt_workspace_bytes);
++        errdefer lt_ws.free();
++        return .{
++            .gpa = gpa,
++            .d = d,
++            .stream = stream,
++            .vops = kernels.visionOps(stream),
++            .w = w,
++            .lt_lib = lt_lib,
++            .lt_handle = lt_handle,
++            .lt_ws = lt_ws,
++        };
++    }
++
++    pub fn deinit(t: *Tower) void {
++        var it = t.lt_plans.valueIterator();
++        while (it.next()) |g| g.deinit();
++        t.lt_plans.deinit(t.gpa);
++        if (t.buf) |*b| b.free();
++        if (t.cs) |*b| b.free();
++        t.table.deinit(t.gpa);
++        t.pin_host.deinit(t.gpa);
++        t.lt_ws.free();
++        _ = t.lt_lib.api.cublasLtDestroy(t.lt_handle);
++        t.lt_lib.close();
++        t.* = undefined;
++    }
++
++    pub fn tokensOf(t: *const Tower, gh: u32, gw: u32) u32 {
++        const r = t.w.cfg.ratio;
++        return ((gh + r - 1) / r) * ((gw + r - 1) / r);
++    }
++
++    /// Device address of the aligner output (`bf16 [tokens, out_dim]`) after `run`.
++    pub fn output(t: *const Tower) u64 {
++        return t.refs.out;
++    }
++
++    /// Device address of the ViT residual stream (`bf16 [gh * gw, dim]`) after `run`.
++    pub fn streamOut(t: *const Tower) u64 {
++        return t.refs.x;
++    }
++
++    /// Runs `patches [gh * gw][3 * patch^2]` through the ViT blocks and 3x3 aligner on `t.stream`.
++    pub fn run(t: *Tower, patches: []const f32, gh: u32, gw: u32, o: Run) !void {
++        const c = t.w.cfg;
++        const n = gh * gw;
++        if (n == 0 or patches.len != @as(usize, n) * c.patchValues()) return error.BadPatches;
++        const tokens = t.tokensOf(gh, gw);
++        try t.ensure(n, tokens);
++        try t.pin_host.resize(t.gpa, patches.len);
++        for (t.pin_host.items, patches) |*dst, v| dst.* = prep.bf16Round(v);
++        try t.uploadAsync(t.refs.pin, std.mem.sliceAsBytes(t.pin_host.items));
++        try t.uploadCosSin(gh, gw);
++
++        const w = t.w;
++        const v = t.vops;
++        const r = t.refs;
++        const D = c.dim;
++        try t.gemm(r.pin, w.patch_w, r.acc, n, c.patchValues(), D);
++        try v.epilogue(r.acc, w.patch_b, 0, r.x, n, D, false, true, false);
++        const cs_ptr = t.cs.?.ptr;
++        const n_blocks = @min(o.blocks orelse c.layers, c.layers);
++        for (w.blocks[0..n_blocks]) |b| {
++            try v.rmsnorm(r.x, b.norm1, r.xn, n, D, c.eps);
++            try t.gemm(r.xn, b.wqkv, r.acc, n, D, 3 * D);
++            try v.qkv(r.acc, b.bqkv, cs_ptr, r.qkv, n, c.heads, c.headDim());
++            try v.attention(r.qkv, r.o, n, c.heads);
++            try t.gemm(r.o, b.wo, r.acc, n, D, D);
++            try v.epilogue(r.acc, b.bo, r.x, r.x, n, D, false, true, true);
++            try v.rmsnorm(r.x, b.norm2, r.xn, n, D, c.eps);
++            try t.gemm(r.xn, b.w1, r.acc, n, D, 2 * c.inter);
++            try v.swiglu(r.acc, r.h, n, c.inter);
++            try t.gemm(r.h, b.w2, r.acc, n, c.inter, D);
++            try v.epilogue(r.acc, 0, r.x, r.x, n, D, false, false, true);
++        }
++        if (!o.finish) return;
++        try v.rmsnorm(r.x, w.norm, r.xn, n, D, c.eps);
++        try v.unshuffle(r.xn, r.u, gh, gw, D, c.ratio);
++        try t.gemm(r.u, w.al_w1, r.acc, tokens, c.alignIn(), c.out_dim);
++        try v.epilogue(r.acc, w.al_b1, 0, r.t, tokens, c.out_dim, true, true, false);
++        try t.gemm(r.t, w.al_w2, r.acc, tokens, c.out_dim, c.out_dim);
++        try v.epilogue(r.acc, w.al_b2, 0, r.out, tokens, c.out_dim, false, true, false);
++    }
++
++    /// Computes row-major `acc[m, n] (f32) = x[m, k] (bf16) @ w[n, k]^T (bf16)` via cuBLASLt.
++    fn gemm(t: *Tower, x: u64, w: u64, acc: u64, m: u32, k: u32, n: u32) !void {
++        const key = [3]u64{ m, n, k };
++        const got = try t.lt_plans.getOrPut(t.gpa, key);
++        if (!got.found_existing) {
++            got.value_ptr.* = lt.Gemm.init(&t.lt_lib, t.lt_handle, .{
++                .ta = .t,
++                .tb = .n,
++                .m = n,
++                .n = m,
++                .k = k,
++                .a = .bf16,
++                .b = .bf16,
++                .c = .f32,
++                .lda = k,
++                .ldb = k,
++                .ldc = n,
++            }, lt_workspace_bytes) catch |err| {
++                t.lt_plans.removeByPtr(got.key_ptr);
++                return err;
++            };
++        }
++        try got.value_ptr.run(1.0, w, x, 0.0, acc, t.lt_ws.ptr, lt_workspace_bytes, t.stream.handle);
++    }
++
++    fn uploadAsync(t: *Tower, dst: u64, bytes: []const u8) !void {
++        // Sync copy ensures host staging buffers (`pin_host`, `table`) cannot be reused early.
++        try t.d.check(t.d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, t.stream.handle), "cuMemcpyHtoDAsync");
++        try t.stream.synchronize();
++    }
++
++    fn uploadCosSin(t: *Tower, gh: u32, gw: u32) !void {
++        const half = t.w.cfg.headDim() / 2;
++        try t.table.resize(t.gpa, @as(usize, gh) * gw * half);
++        vision.ropeTable(t.table.items, gh, gw, t.w.cfg.headDim(), t.w.cfg.theta);
++        const bytes = std.mem.sliceAsBytes(t.table.items);
++        if (t.cs == null or t.cs.?.len < bytes.len) {
++            if (t.cs) |*b| b.free();
++            t.cs = null;
++            t.cs = try cuda.DeviceBuffer.alloc(t.d, @max(bytes.len, scratch_align));
++        }
++        try t.uploadAsync(t.cs.?.ptr, bytes);
++    }
++
++    fn layout(t: *Tower, n: u32, tokens: u32) usize {
++        const c = t.w.cfg;
++        var off: usize = 0;
++        const take = struct {
++            fn f(o: *usize, len: usize) usize {
++                const at = std.mem.alignForward(usize, o.*, scratch_align);
++                o.* = at + @max(len, 4);
++                return at;
++            }
++        }.f;
++        const N: usize = n;
++        const L: usize = tokens;
++        const at = [10]usize{
++            take(&off, N * c.patchValues() * 2),
++            take(&off, N * c.dim * 2),
++            take(&off, N * c.dim * 2),
++            take(&off, @max(N * 2 * c.inter, @max(N * 3 * c.dim, L * c.out_dim)) * 4),
++            take(&off, N * 3 * c.dim * 2),
++            take(&off, N * c.dim * 2),
++            take(&off, N * c.inter * 2),
++            take(&off, L * c.alignIn() * 2),
++            take(&off, L * c.out_dim * 2),
++            take(&off, L * c.out_dim * 2),
++        };
++        if (t.buf) |b| {
++            const p = b.ptr;
++            t.refs = .{
++                .pin = p + at[0],
++                .x = p + at[1],
++                .xn = p + at[2],
++                .acc = p + at[3],
++                .qkv = p + at[4],
++                .o = p + at[5],
++                .h = p + at[6],
++                .u = p + at[7],
++                .t = p + at[8],
++                .out = p + at[9],
++            };
++        }
++        return off;
++    }
++
++    fn ensure(t: *Tower, n: u32, tokens: u32) !void {
++        if (n <= t.cap_n and tokens <= t.cap_t) return;
++        if (t.buf) |*b| b.free();
++        t.buf = null;
++        t.cap_n = @max(n, t.cap_n);
++        t.cap_t = @max(tokens, t.cap_t);
++        t.buf = try cuda.DeviceBuffer.alloc(t.d, t.layout(t.cap_n, t.cap_t));
++        _ = t.layout(t.cap_n, t.cap_t);
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/cuda_vision_weights.zig b/zig/src/families/deepseek_v41/cuda_vision_weights.zig
+new file mode 100644
+index 00000000..1d0c1c2f
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_vision_weights.zig
+@@ -0,0 +1,439 @@
++//! Rank-0 DeepSeek-V4.1 CUDA vision weights loader (BF16/FP8 safetensors and FITQ 2.0 fq6/plain8/exact).
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const fitq2 = core.fitq2.codes;
++const Pack = @import("pack.zig").Pack;
++const Info = @import("pack.zig").Info;
++const DType = @import("pack.zig").DType;
++const fw = @import("fitq2_weights.zig");
++const vision = @import("vision_config.zig");
++const prep = @import("vision_prep.zig");
++
++const align_bytes: usize = 256;
++
++/// Device pointers for one ViT block inside the contiguous GPU vision arena.
++pub const Block = struct {
++    norm1: u64,
++    wqkv: u64,
++    bqkv: u64,
++    wo: u64,
++    bo: u64,
++    norm2: u64,
++    w1: u64,
++    w2: u64,
++};
++
++/// Contiguous rank-0 GPU BF16/FP32 weight arena for the ViT tower, 3x3 aligner, and span delimiters.
++pub const Weights = struct {
++    gpa: std.mem.Allocator,
++    cfg: vision.Config,
++    arena: cuda.DeviceBuffer,
++    patch_w: u64,
++    patch_b: u64,
++    blocks: []Block,
++    norm: u64,
++    al_w1: u64,
++    al_b1: u64,
++    al_w2: u64,
++    al_b2: u64,
++    /// Packed [3][out_dim] bf16 delimiters: image_start (0), image_end (1), image_newline (2).
++    delims: u64,
++
++    pub fn deinit(w: *Weights) void {
++        w.arena.free();
++        w.gpa.free(w.blocks);
++        w.* = undefined;
++    }
++
++    /// Approximate GPU bytes occupied by the rank-0 BF16 vision arena + peak scratch headroom.
++    pub fn estimateBytes(cfg: vision.Config) u64 {
++        const d: u64 = cfg.dim;
++        const inter: u64 = cfg.inter;
++        const out_d: u64 = cfg.out_dim;
++        const patch_vals: u64 = cfg.patchValues();
++        const per_block = (3 * d * d + d * d + 2 * inter * d + d * inter) * 2 + (2 * d) * 4 + (4 * d) * 2;
++        const aligner = (out_d * cfg.alignIn() + out_d * out_d) * 2 + (2 * out_d) * 2;
++        const patch_delims = (d * patch_vals + d + 3 * out_d) * 2 + d * 4;
++        return patch_delims + @as(u64, cfg.layers) * per_block + aligner + (64 << 20);
++    }
++
++    /// Checks whether `pack` carries the vision patch embedding tensor.
++    pub fn present(pack: *const Pack) bool {
++        return pack.has("vision.patch_embed.proj.weight");
++    }
++
++    /// Loads and validates every ViT, aligner, and delimiter tensor into one rank-0 GPU buffer.
++    pub fn load(
++        gpa: std.mem.Allocator,
++        io: std.Io,
++        d: *const cuda.Driver,
++        pack: *const Pack,
++        cfg: vision.Config,
++        is_fitq2: bool,
++    ) !Weights {
++        try cfg.check();
++        var ma = std.heap.ArenaAllocator.init(gpa);
++        defer ma.deinit();
++        const manifest: ?fw.ManifestIndex = if (is_fitq2)
++            try fw.ManifestIndex.loadDir(ma.allocator(), io, pack.dir)
++        else
++            null;
++
++        const D: usize = cfg.dim;
++        const I: usize = cfg.inter;
++        const A: usize = cfg.out_dim;
++        const PV: usize = cfg.patchValues();
++        const AI: usize = cfg.alignIn();
++
++        var off: usize = 0;
++        const patch_w_off = take(&off, D * PV * 2);
++        const patch_b_off = take(&off, D * 2);
++        const blk_offs = try gpa.alloc([8]usize, cfg.layers);
++        defer gpa.free(blk_offs);
++        for (blk_offs) |*bo| {
++            bo.* = .{
++                take(&off, D * 4), // norm1 f32
++                take(&off, 3 * D * D * 2), // wqkv bf16
++                take(&off, 3 * D * 2), // bqkv bf16
++                take(&off, D * D * 2), // wo bf16
++                take(&off, D * 2), // bo bf16
++                take(&off, D * 4), // norm2 f32
++                take(&off, 2 * I * D * 2), // w1 bf16
++                take(&off, D * I * 2), // w2 bf16
++            };
++        }
++        const norm_off = take(&off, D * 4);
++        const al_w1_off = take(&off, A * AI * 2);
++        const al_b1_off = take(&off, A * 2);
++        const al_w2_off = take(&off, A * A * 2);
++        const al_b2_off = take(&off, A * 2);
++        const delims_off = take(&off, 3 * A * 2);
++
++        const host = try gpa.alloc(u8, @max(off, align_bytes));
++        defer gpa.free(host);
++        @memset(host, 0);
++
++        var scratch = DecodeScratch{ .gpa = gpa };
++        defer scratch.deinit();
++
++        const mptr: ?*const fw.ManifestIndex = if (manifest) |*m| m else null;
++        try loadPatchWeight(gpa, io, pack, mptr, cfg, host[patch_w_off..][0 .. D * PV * 2], &scratch);
++        try loadVectorBf16(gpa, io, pack, mptr, "vision.patch_embed.proj.bias", D, host[patch_b_off..][0 .. D * 2]);
++
++        var nb: [128]u8 = undefined;
++        for (blk_offs, 0..) |bo, li| {
++            const k: u32 = @intCast(li);
++            try loadNormF32(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.norm1.weight", .{k}), D, host[bo[0]..][0 .. D * 4]);
++            try loadMatrixBf16(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.attn.wqkv.weight", .{k}), 3 * D, D, host[bo[1]..][0 .. 3 * D * D * 2], &scratch);
++            try loadVectorBf16(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.attn.wqkv.bias", .{k}), 3 * D, host[bo[2]..][0 .. 3 * D * 2]);
++            try loadMatrixBf16(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.attn.wo.weight", .{k}), D, D, host[bo[3]..][0 .. D * D * 2], &scratch);
++            try loadVectorBf16(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.attn.wo.bias", .{k}), D, host[bo[4]..][0 .. D * 2]);
++            try loadNormF32(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.norm2.weight", .{k}), D, host[bo[5]..][0 .. D * 4]);
++            try loadMatrixBf16(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.mlp.w1.weight", .{k}), 2 * I, D, host[bo[6]..][0 .. 2 * I * D * 2], &scratch);
++            try loadMatrixBf16(gpa, io, pack, mptr, try std.fmt.bufPrint(&nb, "vision.blocks.{d}.mlp.w2.weight", .{k}), D, I, host[bo[7]..][0 .. D * I * 2], &scratch);
++        }
++        try loadNormF32(gpa, io, pack, mptr, "vision.norm.weight", D, host[norm_off..][0 .. D * 4]);
++        try loadMatrixBf16(gpa, io, pack, mptr, "aligner.w1.weight", A, AI, host[al_w1_off..][0 .. A * AI * 2], &scratch);
++        try loadVectorBf16(gpa, io, pack, mptr, "aligner.w1.bias", A, host[al_b1_off..][0 .. A * 2]);
++        try loadMatrixBf16(gpa, io, pack, mptr, "aligner.w2.weight", A, A, host[al_w2_off..][0 .. A * A * 2], &scratch);
++        try loadVectorBf16(gpa, io, pack, mptr, "aligner.w2.bias", A, host[al_b2_off..][0 .. A * 2]);
++        inline for (.{ "image_start", "image_end", "image_newline" }, 0..) |name, di| {
++            try loadVectorBf16(gpa, io, pack, mptr, name, A, host[delims_off + di * A * 2 ..][0 .. A * 2]);
++        }
++
++        var arena = try cuda.DeviceBuffer.fromHost(d, host);
++        errdefer arena.free();
++        const base = arena.ptr;
++        const blocks = try gpa.alloc(Block, cfg.layers);
++        errdefer gpa.free(blocks);
++        for (blocks, blk_offs) |*b, bo| {
++            b.* = .{
++                .norm1 = base + bo[0],
++                .wqkv = base + bo[1],
++                .bqkv = base + bo[2],
++                .wo = base + bo[3],
++                .bo = base + bo[4],
++                .norm2 = base + bo[5],
++                .w1 = base + bo[6],
++                .w2 = base + bo[7],
++            };
++        }
++        return .{
++            .gpa = gpa,
++            .cfg = cfg,
++            .arena = arena,
++            .patch_w = base + patch_w_off,
++            .patch_b = base + patch_b_off,
++            .blocks = blocks,
++            .norm = base + norm_off,
++            .al_w1 = base + al_w1_off,
++            .al_b1 = base + al_b1_off,
++            .al_w2 = base + al_w2_off,
++            .al_b2 = base + al_b2_off,
++            .delims = base + delims_off,
++        };
++    }
++};
++
++fn take(off: *usize, len: usize) usize {
++    const at = std.mem.alignForward(usize, off.*, align_bytes);
++    off.* = at + @max(len, 4);
++    return at;
++}
++
++const DecodeScratch = struct {
++    gpa: std.mem.Allocator,
++    f32_buf: []f32 = &.{},
++    f64_buf: []f64 = &.{},
++
++    fn ensure(s: *DecodeScratch, n: usize) !void {
++        if (s.f32_buf.len < n) {
++            if (s.f32_buf.len > 0) s.gpa.free(s.f32_buf);
++            s.f32_buf = &.{};
++            s.f32_buf = try s.gpa.alloc(f32, n);
++        }
++        if (s.f64_buf.len < n) {
++            if (s.f64_buf.len > 0) s.gpa.free(s.f64_buf);
++            s.f64_buf = &.{};
++            s.f64_buf = try s.gpa.alloc(f64, n);
++        }
++    }
++
++    fn deinit(s: *DecodeScratch) void {
++        if (s.f32_buf.len > 0) s.gpa.free(s.f32_buf);
++        if (s.f64_buf.len > 0) s.gpa.free(s.f64_buf);
++    }
++};
++
++fn readExactBytes(gpa: std.mem.Allocator, io: std.Io, pack: *const Pack, info: Info) ![]u8 {
++    const buf = try gpa.alloc(u8, @intCast(info.nbytes));
++    errdefer gpa.free(buf);
++    try pack.read(io, info, .{ .offset = 0, .len = info.nbytes, .stride = info.nbytes, .count = 1 }, buf);
++    return buf;
++}
++
++fn bf16ToF32(bits: u16) f32 {
++    return @bitCast(@as(u32, bits) << 16);
++}
++
++fn f16ToF32(bits: u16) f32 {
++    return @floatCast(@as(f16, @bitCast(bits)));
++}
++
++fn convertToBf16(src: []const u8, dt: DType, dst_bytes: []u8) !void {
++    const count = dst_bytes.len / 2;
++    switch (dt) {
++        .bf16 => {
++            if (src.len != dst_bytes.len) return error.BadVisionTensor;
++            @memcpy(dst_bytes, src);
++        },
++        .f32 => {
++            if (src.len != count * 4) return error.BadVisionTensor;
++            for (0..count) |i| {
++                const v: f32 = @bitCast(std.mem.readInt(u32, src[i * 4 ..][0..4], .little));
++                std.mem.writeInt(u16, dst_bytes[i * 2 ..][0..2], prep.bf16Round(v), .little);
++            }
++        },
++        .f16 => {
++            if (src.len != count * 2) return error.BadVisionTensor;
++            for (0..count) |i| {
++                const v = f16ToF32(std.mem.readInt(u16, src[i * 2 ..][0..2], .little));
++                std.mem.writeInt(u16, dst_bytes[i * 2 ..][0..2], prep.bf16Round(v), .little);
++            }
++        },
++        else => return error.BadVisionTensor,
++    }
++}
++
++fn convertToF32(src: []const u8, dt: DType, dst_bytes: []u8) !void {
++    const count = dst_bytes.len / 4;
++    switch (dt) {
++        .f32 => {
++            if (src.len != dst_bytes.len) return error.BadVisionTensor;
++            @memcpy(dst_bytes, src);
++        },
++        .bf16 => {
++            if (src.len != count * 2) return error.BadVisionTensor;
++            for (0..count) |i| {
++                const v = bf16ToF32(std.mem.readInt(u16, src[i * 2 ..][0..2], .little));
++                std.mem.writeInt(u32, dst_bytes[i * 4 ..][0..4], @bitCast(v), .little);
++            }
++        },
++        .f16 => {
++            if (src.len != count * 2) return error.BadVisionTensor;
++            for (0..count) |i| {
++                const v = f16ToF32(std.mem.readInt(u16, src[i * 2 ..][0..2], .little));
++                std.mem.writeInt(u32, dst_bytes[i * 4 ..][0..4], @bitCast(v), .little);
++            }
++        },
++        else => return error.BadVisionTensor,
++    }
++}
++
++fn resolveExactInfo(pack: *const Pack, manifest: ?*const fw.ManifestIndex, name: []const u8) !Info {
++    if (manifest) |m| {
++        const rec = m.get(name) orelse return error.MissingVisionTensor;
++        if (rec.kind != .exact) return error.BadVisionTensor;
++        return pack.need(rec.part_data orelse name) catch return error.MissingVisionTensor;
++    }
++    return pack.need(name) catch return error.MissingVisionTensor;
++}
++
++fn loadVectorBf16(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    pack: *const Pack,
++    manifest: ?*const fw.ManifestIndex,
++    name: []const u8,
++    len: usize,
++    dst: []u8,
++) !void {
++    const info = try resolveExactInfo(pack, manifest, name);
++    if (info.rank != 1 or info.shape[0] != len) return error.BadVisionTensor;
++    const raw = try readExactBytes(gpa, io, pack, info);
++    defer gpa.free(raw);
++    try convertToBf16(raw, info.dtype, dst);
++}
++
++fn loadNormF32(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    pack: *const Pack,
++    manifest: ?*const fw.ManifestIndex,
++    name: []const u8,
++    len: usize,
++    dst: []u8,
++) !void {
++    const info = try resolveExactInfo(pack, manifest, name);
++    if (info.rank != 1 or info.shape[0] != len) return error.BadVisionTensor;
++    const raw = try readExactBytes(gpa, io, pack, info);
++    defer gpa.free(raw);
++    try convertToF32(raw, info.dtype, dst);
++}
++
++fn loadPatchWeight(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    pack: *const Pack,
++    manifest: ?*const fw.ManifestIndex,
++    cfg: vision.Config,
++    dst: []u8,
++    scratch: *DecodeScratch,
++) !void {
++    const name = "vision.patch_embed.proj.weight";
++    const d: usize = cfg.dim;
++    const pv: usize = cfg.patchValues();
++    if (manifest) |m| {
++        const rec = m.get(name) orelse return error.MissingVisionTensor;
++        if (rec.kind == .packed_mat or rec.kind == .plain8) {
++            return decodeFitq2Matrix(gpa, io, pack, m, rec, d, pv, dst, scratch);
++        }
++    }
++    const info = try resolveExactInfo(pack, manifest, name);
++    const ok2d = info.rank == 2 and info.shape[0] == d and info.shape[1] == pv;
++    const ok4d = info.rank == 4 and info.shape[0] == d and info.shape[1] == 3 and info.shape[2] == cfg.patch and info.shape[3] == cfg.patch;
++    if (!ok2d and !ok4d) return error.BadVisionTensor;
++    const raw = try readExactBytes(gpa, io, pack, info);
++    defer gpa.free(raw);
++    try convertToBf16(raw, info.dtype, dst);
++}
++
++fn loadMatrixBf16(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    pack: *const Pack,
++    manifest: ?*const fw.ManifestIndex,
++    name: []const u8,
++    n: usize,
++    k: usize,
++    dst: []u8,
++    scratch: *DecodeScratch,
++) !void {
++    if (manifest) |m| {
++        const rec = m.get(name) orelse return error.MissingVisionTensor;
++        if (rec.kind == .packed_mat or rec.kind == .plain8) {
++            return decodeFitq2Matrix(gpa, io, pack, m, rec, n, k, dst, scratch);
++        }
++        if (rec.kind != .exact) return error.BadVisionTensor;
++        const info = pack.need(rec.part_data orelse name) catch return error.MissingVisionTensor;
++        if (info.rank != 2 or info.shape[0] != n or info.shape[1] != k) return error.BadVisionTensor;
++        const raw = try readExactBytes(gpa, io, pack, info);
++        defer gpa.free(raw);
++        return convertToBf16(raw, info.dtype, dst);
++    }
++    const info = pack.need(name) catch return error.MissingVisionTensor;
++    if (info.rank != 2 or info.shape[0] != n or info.shape[1] != k) return error.BadVisionTensor;
++    const raw = try readExactBytes(gpa, io, pack, info);
++    defer gpa.free(raw);
++    try convertToBf16(raw, info.dtype, dst);
++}
++
++fn decodeFitq2Matrix(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    pack: *const Pack,
++    m: *const fw.ManifestIndex,
++    rec: fw.Record,
++    n: usize,
++    k: usize,
++    dst: []u8,
++    scratch: *DecodeScratch,
++) !void {
++    if (rec.rank != 2 or rec.shape[0] != n or rec.shape[1] != k) return error.BadVisionTensor;
++    const raw_code = rec.code orelse return error.BadFitqManifest;
++    if ((raw_code == .plain8) != (rec.kind == .plain8)) return error.UnsupportedFitqCode;
++    const code: ?fitq2.Code = if (raw_code == .plain8) null else fitq2.Code.parse(@tagName(raw_code)) orelse return error.UnsupportedFitqCode;
++    if (!std.math.isFinite(rec.unit) or rec.unit <= 0) return error.BadFitqManifest;
++    if (rec.rot_in == 0 or rec.rot_out == 0 or !std.math.isPowerOfTwo(rec.rot_in) or !std.math.isPowerOfTwo(rec.rot_out) or
++        k % rec.rot_in != 0 or n % rec.rot_out != 0) return error.BadFitqManifest;
++
++    const data_info = try fw.needPart(pack, if (code == null) rec.part_u8 else rec.part_streams);
++    const srow_info = try fw.needPart(pack, rec.part_s_row);
++    if (code != null) {
++        if (!data_info.is(.u32, &.{ k / 16, n / 16, raw_code.words() })) return error.BadVisionTensor;
++    } else if (!data_info.is(.u8, &.{ n, k })) return error.BadVisionTensor;
++    if (!srow_info.is(.f32, &.{n})) return error.BadVisionTensor;
++
++    const data_raw = try readExactBytes(gpa, io, pack, data_info);
++    defer gpa.free(data_raw);
++    const srow_raw = try readExactBytes(gpa, io, pack, srow_info);
++    defer gpa.free(srow_raw);
++
++    var sign_in_raw: []u8 = &.{};
++    defer if (sign_in_raw.len > 0) gpa.free(sign_in_raw);
++    if (rec.rot_in > 1) {
++        const sk = rec.sign_in orelse return error.MissingFitqSign;
++        const sbits = try m.signBitsName(sk);
++        const si_info = pack.need(sbits) catch return error.MissingFitqSign;
++        if (!si_info.is(.u32, &.{k / 32})) return error.BadVisionTensor;
++        sign_in_raw = try readExactBytes(gpa, io, pack, si_info);
++    }
++
++    var out_signs_raw: []u8 = &.{};
++    defer if (out_signs_raw.len > 0) gpa.free(out_signs_raw);
++    if (rec.rot_out > 1) {
++        const os_info = try fw.needPart(pack, rec.part_out_signs);
++        if (!os_info.is(.u32, &.{n / 32})) return error.BadVisionTensor;
++        out_signs_raw = try readExactBytes(gpa, io, pack, os_info);
++    }
++
++    try scratch.ensure(n * k);
++    fitq2.decodeMatrixOriginal(
++        code,
++        data_raw,
++        srow_raw,
++        sign_in_raw,
++        out_signs_raw,
++        n,
++        k,
++        rec.rot_in,
++        rec.rot_out,
++        if (code == null) 1.0 else rec.unit,
++        scratch.f32_buf[0 .. n * k],
++        scratch.f64_buf[0 .. n * k],
++    );
++    for (0..n * k) |idx| {
++        std.mem.writeInt(u16, dst[idx * 2 ..][0..2], prep.bf16Round(scratch.f32_buf[idx]), .little);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/engine_hooks.zig b/zig/src/families/deepseek_v41/engine_hooks.zig
+index 455e3394..47193c9b 100644
+--- a/zig/src/families/deepseek_v41/engine_hooks.zig
++++ b/zig/src/families/deepseek_v41/engine_hooks.zig
+@@ -19,6 +19,7 @@ pub fn open(f: *Forward) !void {
+         .gate = &@import("engram_gate_fwd.zig").table,
+         .round_graph = &round_graph_table,
+         .greedy = &greedy_table,
++        .vision = &@import("cuda_vision_rows.zig").table,
+         .branches = &@import("branches.zig").hooks_table,
+     });
+     try @import("forward_prefill.zig").attach(f);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index a1821f56..b8bede5e 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,8 +50,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_DS_NON_BOS_GUARD") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 108, 52, 35, 56 }, counts);
+-    for ([_][]const u8{ "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
++    try t.expectEqual([4]usize{ 109, 52, 35, 56 }, counts);
++    for ([_][]const u8{ "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV", "TF_DSV41_VISION" }) |name| {
+         try t.expectEqual(e.Kind.flag, e.rule(name).kind);
+         try check(name, "1", true);
+         try check(name, "2", false);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 288f1e4c..46d31f66 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -68,6 +68,10 @@ pub const State = struct {
+     /// what "w.taps" holds after the prompt: positions [taps_at, taps_at + taps_rows) at rows 0 ..: the DSpark hand-off
+     taps_at: u64 = 0,
+     taps_rows: u32 = 0,
++    /// cached per-segment image/text row map for `glue.image_split` / `glue.image_merge` (all ranks)
++    vis_map: ?cuda.DeviceBuffer = null,
++    vis_map_len: usize = 0,
++    vis_map_hash: u64 = 0,
+ 
+     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+         s.long.deinit(gpa);
+@@ -79,6 +83,7 @@ pub const State = struct {
+         if (s.k4ws.send) |*b| b.free();
+         if (s.k4ws.gathered) |*b| b.free();
+         if (s.masked) |*b| b.free();
++        if (s.vis_map) |*b| b.free();
+         s.ids.deinit(gpa);
+         s.next.deinit(gpa);
+         if (s.agreement) |*x| x.deinit();
+@@ -408,6 +413,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+     const start = f.slot.pos;
+     const na: u32 = @intCast(ia.len);
+     const nb: u32 = @intCast(ib.len);
++    if (image_opts.hasImage(ia.ptr[0 .. na + nb])) return false;
+     // under TF_DSV41_PF_4K a micro-batch past the forward's rows is a 4K one (both in the workspace: wsPair)
+     const big = st.k4 and @max(na, nb) > f.opts.prefill_rows;
+     const o0 = image_opts.segmentOptions(f, ia.ptr[0 .. na + nb]);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index fee6b3c5..d633c7e9 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -45,7 +45,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+         @memcpy(t.ids[0..t.len], f.slot.tail[0..t.len]);
+         try all.appendSlice(a, sg.ids);
+     }
+-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return error.Unsupported;
++    if (image_opts.hasImage(all.items) or image_opts.segmentOptions(f, all.items).image_rows != 0) return error.Unsupported;
+     const cs = try block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole);
+     try ready(f);
+     // the pages of every segment's positions, before any launch (each on its slot's table)
+@@ -92,7 +92,7 @@ pub fn runnable(f: *Forward, segs: []const MultiSeg) !bool {
+         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
+         try all.appendSlice(a, sg.ids);
+     }
+-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
++    if (image_opts.hasImage(all.items) or image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
+     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole) catch |e| switch (e) {
+         error.Unsupported => return false,
+         else => return e,
+@@ -114,7 +114,7 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
+         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
+         try all.appendSlice(a, sg.ids);
+     }
+-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
++    if (image_opts.hasImage(all.items) or image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
+     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, try decoderLayers(f, try f.backbone(a)), spans, .decoder) catch |e| switch (e) {
+         error.Unsupported => return false,
+         else => return e,
+diff --git a/zig/src/families/deepseek_v41/image_opts.zig b/zig/src/families/deepseek_v41/image_opts.zig
+index f325d920..06af34e7 100644
+--- a/zig/src/families/deepseek_v41/image_opts.zig
++++ b/zig/src/families/deepseek_v41/image_opts.zig
+@@ -2,9 +2,10 @@
+ const std = @import("std");
+ const block = @import("block.zig");
+ const Forward = @import("forward.zig").Forward;
++const prep = @import("vision_prep.zig");
+ 
+ /// The first virtual id of an image position; text ids sit below it.
+-pub const VBASE: u32 = 1 << 24;
++pub const VBASE: u32 = prep.vbase;
+ 
+ pub fn isVid(t: u32) bool {
+     return t >= VBASE;
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 09d98004..6edf8097 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -12,6 +12,7 @@ pub const ops = @import("kernels_ops.zig");
+ pub const native = @import("kernels_native.zig");
+ pub const release = @import("kernels_release.zig");
+ pub const fitq2_mod = @import("kernels_fitq2.zig");
++pub const vision_mod = @import("kernels_vision.zig");
+ /// sampling.cu (its own module, loaded by the keyed sampler)
+ pub const sampling = @import("sampling_kernels.zig");
+ 
+@@ -62,6 +63,7 @@ pub const images = struct {
+     pub const native_gemm: []const u8 = if (available) &Blob("dsv41_fatbin_dsv41_native_gemm").bytes else &.{};
+     pub const native_misc: []const u8 = if (available) &Blob("dsv41_fatbin_dsv41_native_misc").bytes else &.{};
+     pub const fitq2_glue: []const u8 = if (available) &Blob("dsv41_fatbin_dsv41_fitq2_glue").bytes else &.{};
++    pub const vision: []const u8 = if (available) &Blob("dsv41_fatbin_dsv41_vision").bytes else &.{};
+ };
+ 
+ /// lin2.cu (ours, TF_DSV41_LIN2): optional (zig/build/cuda.zig), an empty image when the build has none.
+@@ -94,12 +96,13 @@ fn env(name: [:0]const u8) ?[]const u8 {
+ 
+ pub const Kernels = struct {
+     pub const Fitq2 = fitq2_mod.Fitq2;
+-    mods: [36]cuda.Module,
++    mods: [37]cuda.Module,
+     kv_glue: kv_glue.Functions,
+     exl3: exl3.Functions,
+     dense: dense.Functions,
+     ops: ops.Functions,
+     native_fns: native.Functions,
++    vision_fns: vision_mod.Functions,
+     sms: usize,
+     sm: u32,
+     rel: ?Release = null,
+@@ -140,7 +143,7 @@ pub const Kernels = struct {
+             images.topk_keys,        images.pointwise,    images.kvsplit,        images.glue,        images.x3gm3,
+             images.pfglue,           images.router_glue,  images.kv_glue,        images.x3ld_epi,    images.topk_b,
+             images.native_norm_rope, images.native_index, images.native_attn_pf, images.native_gemm, images.native_misc,
+-            images.fitq2_glue,
++            images.fitq2_glue,       images.vision,
+         };
+         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
+         var loaded: usize = 0;
+@@ -157,6 +160,7 @@ pub const Kernels = struct {
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+         k.native_fns = try native.Functions.resolve(m[7], m[30], m[31], m[32], m[33], m[34], optin);
++        k.vision_fns = try vision_mod.Functions.resolve(m[36]);
+         if (try @import("sys").environment.read(bool, "TF_DS_NON_BOS_GUARD", false))
+             k.ops.non_bos_guard = try @import("kernels_non_bos_guard.zig").Set.load(d, if (available) &Blob("dsv41_fatbin_dsv41_router_guard").bytes else &.{});
+         errdefer if (k.ops.non_bos_guard) |*g| g.mod.unload();
+@@ -304,6 +308,11 @@ pub const Kernels = struct {
+         return .{ .f = &k.kv_glue, .stream = s };
+     }
+ 
++    /// Vision tower and multimodal prefill glue launches on one stream.
++    pub fn visionOps(k: *const Kernels, s: cuda.Stream) vision_mod.Ops {
++        return .{ .f = &k.vision_fns, .s = s };
++    }
++
+     /// The dense-linear launches on one stream.
+     pub fn linears(k: *const Kernels, s: cuda.Stream) dense.Ops {
+         return .{ .f = &k.dense, .s = s };
+@@ -424,6 +433,8 @@ test {
+     std.testing.refAllDecls(native.Functions);
+     std.testing.refAllDecls(release);
+     std.testing.refAllDecls(release.Ops);
++    std.testing.refAllDecls(vision_mod);
++    std.testing.refAllDecls(vision_mod.Ops);
+ }
+ 
+ test {
+diff --git a/zig/src/families/deepseek_v41/kernels_vision.zig b/zig/src/families/deepseek_v41/kernels_vision.zig
+new file mode 100644
+index 00000000..78c4e262
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_vision.zig
+@@ -0,0 +1,183 @@
++//! DeepSeek-V4.1 CUDA vision tower and prefill glue kernel wrappers (`deepseek_v41/vision.cu`).
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const Functions = struct {
++    rmsnorm: cuda.Function,
++    epi: cuda.Function,
++    qkv: cuda.Function,
++    attn: cuda.Function,
++    swiglu: cuda.Function,
++    unshuffle: cuda.Function,
++    fill: cuda.Function,
++    keep: cuda.Function,
++    split_bf16: cuda.Function,
++    merge_bf16: cuda.Function,
++    merge_f32: cuda.Function,
++
++    pub fn resolve(m: cuda.Module) !Functions {
++        return .{
++            .rmsnorm = try m.function("tf_dsv41_vis_rmsnorm"),
++            .epi = try m.function("tf_dsv41_vis_epi"),
++            .qkv = try m.function("tf_dsv41_vis_qkv"),
++            .attn = try m.function("tf_dsv41_vis_attn"),
++            .swiglu = try m.function("tf_dsv41_vis_swiglu"),
++            .unshuffle = try m.function("tf_dsv41_vis_unshuffle"),
++            .fill = try m.function("tf_dsv41_vis_fill"),
++            .keep = try m.function("tf_dsv41_vis_keep"),
++            .split_bf16 = try m.function("tf_dsv41_vis_split_bf16"),
++            .merge_bf16 = try m.function("tf_dsv41_vis_merge_bf16"),
++            .merge_f32 = try m.function("tf_dsv41_vis_merge_f32"),
++        };
++    }
++};
++
++pub const Ops = struct {
++    f: *const Functions,
++    s: cuda.Stream,
++
++    fn ceilDiv(n: u32, d: u32) u32 {
++        return (n + d - 1) / d;
++    }
++
++    fn go(o: Ops, func: cuda.Function, gx: u32, gy: u32, gz: u32, bx: u32, args: *cuda.Args) !void {
++        try cuda.launch.launch(func, .{ .grid = .{ .x = gx, .y = gy, .z = gz }, .block = .{ .x = bx } }, o.s, args);
++    }
++
++    pub fn rmsnorm(o: Ops, x: u64, w: u64, y: u64, rows: u32, dim: u32, eps: f32) !void {
++        if (rows == 0) return;
++        var args: cuda.Args = .{};
++        args.add(x);
++        args.add(w);
++        args.add(y);
++        args.add(rows);
++        args.add(dim);
++        args.add(eps);
++        try o.go(o.f.rmsnorm, rows, 1, 1, 256, &args);
++    }
++
++    pub fn epilogue(o: Ops, acc: u64, bias: u64, res: u64, y: u64, rows: u32, n: u32, gelu: bool, has_bias: bool, has_res: bool) !void {
++        if (rows == 0 or n == 0) return;
++        var args: cuda.Args = .{};
++        args.add(acc);
++        args.add(if (has_bias) bias else acc);
++        args.add(if (has_res) res else acc);
++        args.add(y);
++        args.add(rows);
++        args.add(n);
++        args.add(@as(u32, @intFromBool(gelu)));
++        args.add(@as(u32, @intFromBool(has_bias)));
++        args.add(@as(u32, @intFromBool(has_res)));
++        try o.go(o.f.epi, ceilDiv(n, 256), rows, 1, 256, &args);
++    }
++
++    pub fn qkv(o: Ops, acc: u64, bias: u64, cs: u64, out: u64, rows: u32, heads: u32, hd: u32) !void {
++        if (rows == 0) return;
++        const half = hd / 2;
++        var args: cuda.Args = .{};
++        args.add(acc);
++        args.add(bias);
++        args.add(cs);
++        args.add(out);
++        args.add(rows);
++        args.add(heads);
++        args.add(hd);
++        try o.go(o.f.qkv, ceilDiv(half, 32), rows, 3 * heads, 32, &args);
++    }
++
++    pub fn attention(o: Ops, qkv_ptr: u64, out: u64, rows: u32, heads: u32) !void {
++        if (rows == 0) return;
++        var args: cuda.Args = .{};
++        args.add(qkv_ptr);
++        args.add(out);
++        args.add(rows);
++        args.add(heads);
++        args.add(@as(f32, 0.125));
++        try o.go(o.f.attn, rows, heads, 1, 32, &args);
++    }
++
++    pub fn swiglu(o: Ops, acc: u64, y: u64, rows: u32, inter: u32) !void {
++        if (rows == 0 or inter == 0) return;
++        var args: cuda.Args = .{};
++        args.add(acc);
++        args.add(y);
++        args.add(rows);
++        args.add(inter);
++        try o.go(o.f.swiglu, ceilDiv(inter, 256), rows, 1, 256, &args);
++    }
++
++    pub fn unshuffle(o: Ops, x: u64, y: u64, nh: u32, nw: u32, dim: u32, r: u32) !void {
++        const lh = (nh + r - 1) / r;
++        const lw = (nw + r - 1) / r;
++        const cols = dim * r * r;
++        if (lh == 0 or lw == 0 or cols == 0) return;
++        var args: cuda.Args = .{};
++        args.add(x);
++        args.add(y);
++        args.add(nh);
++        args.add(nw);
++        args.add(lh);
++        args.add(lw);
++        args.add(dim);
++        args.add(r);
++        try o.go(o.f.unshuffle, ceilDiv(cols, 256), lh * lw, 1, 256, &args);
++    }
++
++    pub fn fill(o: Ops, feat: u64, delim: u64, src: u64, rows_buf: u64, rows: u32, dim: u32) !void {
++        if (rows == 0 or dim == 0) return;
++        var args: cuda.Args = .{};
++        args.add(feat);
++        args.add(delim);
++        args.add(src);
++        args.add(rows_buf);
++        args.add(rows);
++        args.add(dim);
++        try o.go(o.f.fill, ceilDiv(dim, 256), rows, 1, 256, &args);
++    }
++
++    pub fn keep(o: Ops, ids: u64, out: u64, rows: u32, vbase: u32) !void {
++        if (rows == 0) return;
++        var args: cuda.Args = .{};
++        args.add(ids);
++        args.add(out);
++        args.add(rows);
++        args.add(vbase);
++        try o.go(o.f.keep, ceilDiv(rows, 256), 1, 1, 256, &args);
++    }
++
++    pub fn splitBf16(o: Ops, x: u64, xi: u64, xt: u64, map: u64, rows: u32, dim: u32) !void {
++        if (rows == 0 or dim == 0) return;
++        var args: cuda.Args = .{};
++        args.add(x);
++        args.add(xi);
++        args.add(xt);
++        args.add(map);
++        args.add(rows);
++        args.add(dim);
++        try o.go(o.f.split_bf16, ceilDiv(dim, 256), rows, 1, 256, &args);
++    }
++
++    pub fn mergeBf16(o: Ops, pi: u64, pt: u64, out: u64, map: u64, rows: u32, dim: u32) !void {
++        if (rows == 0 or dim == 0) return;
++        var args: cuda.Args = .{};
++        args.add(pi);
++        args.add(pt);
++        args.add(out);
++        args.add(map);
++        args.add(rows);
++        args.add(dim);
++        try o.go(o.f.merge_bf16, ceilDiv(dim, 256), rows, 1, 256, &args);
++    }
++
++    pub fn mergeF32(o: Ops, pi: u64, pt: u64, out: u64, map: u64, rows: u32, dim: u32) !void {
++        if (rows == 0 or dim == 0) return;
++        var args: cuda.Args = .{};
++        args.add(pi);
++        args.add(pt);
++        args.add(out);
++        args.add(map);
++        args.add(rows);
++        args.add(dim);
++        try o.go(o.f.merge_f32, ceilDiv(dim, 256), rows, 1, 256, &args);
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/kv_pool_auto.zig b/zig/src/families/deepseek_v41/kv_pool_auto.zig
+index f0a0d5a6..4edc7b27 100644
+--- a/zig/src/families/deepseek_v41/kv_pool_auto.zig
++++ b/zig/src/families/deepseek_v41/kv_pool_auto.zig
+@@ -294,7 +294,8 @@ pub fn bootSetup(
+     const pool_want = (try parsePoolEnv(@intCast(limit), world)) != .off and !staged;
+     m.carve = try kvs.openCarveout(gpa, &m.driver, pool_want, @import("sys").environment.Process{});
+     const scr = kn.streamScratch(&m.cfg, limit, m.f.opts.prefill_rows);
+-    const resident: u64 = if (lazy_on) 0 else scr;
++    const vis_scratch: u64 = if (m.vision != null) 256 << 20 else 0;
++    const resident: u64 = (if (lazy_on) 0 else scr) + vis_scratch;
+     const required_ws = !pf.state(&m.f).k4_opportunistic;
+     var ws: u64 = if (o.own_prefill and required_ws) try pf.workspaceBytes(&m.f, @intCast(m.f.opts.prefill_rows)) else 0;
+     ws = @import("forward_prefill_cone.zig").bootWorkspace(&m.f, ws);
+diff --git a/zig/src/families/deepseek_v41/named.zig b/zig/src/families/deepseek_v41/named.zig
+index b24a9ee9..4844a6a1 100644
+--- a/zig/src/families/deepseek_v41/named.zig
++++ b/zig/src/families/deepseek_v41/named.zig
+@@ -74,6 +74,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
+     .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .f32 } },
+     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
+     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
++    .{ "ffn.gate.bias_vl", Rule{ .name = "moe.bias_vl", .out = .f32 } },
+     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
+     .{ "engram.k_weight", Rule{ .name = "engram.qk", .out = .qk } },
+ });
+diff --git a/zig/src/families/deepseek_v41/names.zig b/zig/src/families/deepseek_v41/names.zig
+index 4f8de1e0..9a96ca3d 100644
+--- a/zig/src/families/deepseek_v41/names.zig
++++ b/zig/src/families/deepseek_v41/names.zig
+@@ -196,6 +196,11 @@ pub const Natives = List(NativeSpec, 24);
+ 
+ /// A block's native tensors: norms, mHC mixers, the sink, compressor / indexer pieces, the router, Engram's q.k.
+ pub fn blockNatives(c: *const Config, layer: u32) !Natives {
++    return blockNativesWith(c, layer, false);
++}
++
++/// Like `blockNatives`, adding backbone `ffn.gate.bias_vl` when `image_bias` is enabled.
++pub fn blockNativesWith(c: *const Config, layer: u32, image_bias: bool) !Natives {
+     var n: Natives = .{};
+     const hc = c.hc_mult;
+     const mix = (2 + hc) * hc; // pre (hc), post (hc) and the hc x hc residual mix
+@@ -219,6 +224,7 @@ pub fn blockNatives(c: *const Config, layer: u32) !Natives {
+     const ex = c.expertsOf(layer);
+     try n.push(.m("ffn.gate.weight", .half, ex.count, c.hidden));
+     try n.push(.v("ffn.gate.bias", .bias, ex.count));
++    if (image_bias and c.isBackbone(layer)) try n.push(.v("ffn.gate.bias_vl", .bias, ex.count));
+     if (c.isEngram(layer)) {
+         try n.push(.m("engram.q_weight", .param, hc, c.hidden));
+         try n.push(.m("engram.k_weight", .param, hc, c.hidden));
+diff --git a/zig/src/families/deepseek_v41/plan.zig b/zig/src/families/deepseek_v41/plan.zig
+index 6ac8d049..8e04fabc 100644
+--- a/zig/src/families/deepseek_v41/plan.zig
++++ b/zig/src/families/deepseek_v41/plan.zig
+@@ -199,6 +199,7 @@ pub const Options = struct {
+     dspark: bool = false,
+     /// TF_DSV41_FLOAT_LINEAR: a backbone projection the pack keeps as a float matrix alone is a native, not a group
+     float_linear: bool = false,
++    image_bias: bool = false,
+ };
+ 
+ pub const Builder = struct {
+@@ -305,7 +306,7 @@ pub const Builder = struct {
+         const block = try b.dupe(try names.blockPrefix(b.c, index, &pb));
+         const has_shared = b.pack.has(try std.fmt.bufPrint(&b.buf, "{s}.ffn.shared_experts.w1.trellis", .{block}));
+         const specs = try names.blockGroups(b.c, index, b.o.rank, b.o.world, has_shared);
+-        var nspecs = try names.blockNatives(b.c, index);
++        var nspecs = try names.blockNativesWith(b.c, index, b.o.image_bias);
+         var kept: std.ArrayList(GroupPlan) = try .initCapacity(b.a, specs.len);
+         for (specs.items()) |s| {
+             var nb: [128]u8 = undefined;
+diff --git a/zig/src/families/deepseek_v41/plan_fitq2.zig b/zig/src/families/deepseek_v41/plan_fitq2.zig
+index 06f6a85e..41f8ab1a 100644
+--- a/zig/src/families/deepseek_v41/plan_fitq2.zig
++++ b/zig/src/families/deepseek_v41/plan_fitq2.zig
+@@ -483,7 +483,7 @@ pub fn layer(b: *Builder, m: *const fw.ManifestIndex, index: u32, engram_out: *s
+         }
+     }
+ 
+-    const nspecs = try names.blockNatives(b.c, index);
++    const nspecs = try names.blockNativesWith(b.c, index, b.o.image_bias);
+     const natives = try b.a.alloc(plan.NativePlan, nspecs.len);
+     for (nspecs.items(), natives) |s, *v| {
+         var nb: [128]u8 = undefined;
+diff --git a/zig/src/families/deepseek_v41/plan_release.zig b/zig/src/families/deepseek_v41/plan_release.zig
+index 2ffca79b..01895176 100644
+--- a/zig/src/families/deepseek_v41/plan_release.zig
++++ b/zig/src/families/deepseek_v41/plan_release.zig
+@@ -149,7 +149,7 @@ pub fn layer(b: *Builder, index: u32) !plan.LayerPlan {
+             },
+         }
+     }
+-    const nspecs = try names.blockNatives(b.c, index);
++    const nspecs = try names.blockNativesWith(b.c, index, b.o.image_bias);
+     const natives = try b.a.alloc(plan.NativePlan, nspecs.len);
+     for (nspecs.items(), natives) |s, *v| {
+         var nb: [128]u8 = undefined;
+diff --git a/zig/src/families/deepseek_v41/serve_cli.zig b/zig/src/families/deepseek_v41/serve_cli.zig
+index 8aa92f91..8d3f238e 100644
+--- a/zig/src/families/deepseek_v41/serve_cli.zig
++++ b/zig/src/families/deepseek_v41/serve_cli.zig
+@@ -10,13 +10,14 @@ fn drafts() !bool {
+ }
+ 
+ pub fn follow(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8) !u8 {
+-    return followAt(gpa, io, pack, assets, null, null);
++    return followAt(gpa, io, pack, assets, null, null, null);
+ }
+ 
+-/// `follow` with rank 0's drafts (null: TF_DSV41_DRAFTS) and, from serve's flags, this rank's place (null: TF_TP_*).
+-pub fn followAt(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8, with_drafts: ?bool, place: ?@import("rank_place.zig").Place) !u8 {
++/// `follow` with rank 0's drafts/vision (null: env) and this rank's place (null: TF_TP_*).
++pub fn followAt(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8, with_drafts: ?bool, place: ?@import("rank_place.zig").Place, with_vision: ?bool) !u8 {
+     const front = try model.frontStageEnv();
+-    const m = try model.Model.open(gpa, io, pack, assets, .{ .drafts = if (front) false else with_drafts orelse try drafts(), .own_prefill = (try model.ownPrefillEnv()), .layers = if (front) null else try model.layersEnv(gpa), .front_stage = front, .place = place });
++    const vis = if (front) false else with_vision orelse try @import("cuda_vision_boot.zig").visionEnv();
++    const m = try model.Model.open(gpa, io, pack, assets, .{ .drafts = if (front) false else with_drafts orelse try drafts(), .own_prefill = (try model.ownPrefillEnv()), .layers = if (front) null else try model.layersEnv(gpa), .front_stage = front, .place = place, .vision_enabled = vis });
+     defer m.close();
+     @import("model_supervisor.zig").installStopSignals();
+     return followLoaded(m, followStartup) catch |err| {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 124e4398..e89ccea4 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -51,8 +51,8 @@ pub fn chip(_: Allocator) ?[]const u8 {
+ 
+ /// The engine for `o.dir`, or null with `problem` set (the native_engines contract).
+ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+-    const assets = try startable(a, o, problem) orelse return null;
+-    const s = Served.openWithLanes(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib, o.lanes, o.lanes_fixed, null, Place.of(o)) catch |e| {
++    const assets = try startable(a, io, o, problem) orelse return null;
++    const s = Served.openWithLanes(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib, o.lanes, o.lanes_fixed, null, Place.of(o), o.vision) catch |e| {
+         problem.* = try std.fmt.allocPrint(a, "the DeepSeek-V4.1 CUDA engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
+         return null;
+     };
+@@ -61,8 +61,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+ 
+ /// A rank above 0 named by `serve --tp N --rank R`: it loads its share and runs rank 0's steps until rank 0 stops.
+ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !bool {
+-    const assets = try startable(a, o, problem) orelse return false;
+-    const status = @import("serve_cli.zig").followAt(gpa, io, o.dir, assets, o.drafts, Place.of(o)) catch |e| {
++    const assets = try startable(a, io, o, problem) orelse return false;
++    const status = @import("serve_cli.zig").followAt(gpa, io, o.dir, assets, o.drafts, Place.of(o), o.vision != null) catch |e| {
+         problem.* = try std.fmt.allocPrint(a, "rank {d} of the DeepSeek-V4.1 CUDA engine cannot follow {s} ({s})", .{ o.rank, o.dir, @errorName(e) });
+         return false;
+     };
+@@ -71,7 +71,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
+ }
+ 
+ /// The assets folder when this checkpoint may start here; null with `problem` set when it may not.
+-fn startable(a: Allocator, o: api.Open, problem: *[]const u8) !?[]const u8 {
++fn startable(a: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?[]const u8 {
+     if (try o.slideRefusal(a, "CUDA")) |why| {
+         problem.* = why;
+         return null;
+@@ -95,6 +95,7 @@ fn startable(a: Allocator, o: api.Open, problem: *[]const u8) !?[]const u8 {
+         problem.* = try std.fmt.allocPrint(a, "this build serves deepseek_v41 checkpoints only, not {s}", .{o.model_type});
+         return null;
+     }
++    if (!try @import("serve_vision.zig").validateStartable(a, io, o, problem)) return null;
+     return startupEnv("TF_DSV41_ASSETS") orelse {
+         problem.* = model.asset_names.unset;
+         return null;
+@@ -123,23 +124,15 @@ pub const Served = struct {
+     sched: ?*sched_host.SchedHost = null,
+     /// TF_DSV41_LOOKUP_PLAN=1 (draft/lookup.zig): priced lookup drafts for each request's copies
+     lookup: ?*lookup.Planner = null,
++    vision_prep: @import("serve_vision.zig").Prep = undefined,
+ 
+     /// Rank 0's engine over a loaded model (`drafts`: DSpark's pass, else serial windows through the same lanes).
+     pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64) !*Served {
+-        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null);
++        return openWithLanes(gpa, io, dir, assets, drafts, context, prompt_cache_gib, 1, false, null, null, null);
+     }
+ 
+-    pub fn openBound(
+-        gpa: Allocator,
+-        io: std.Io,
+-        dir: []const u8,
+-        assets: []const u8,
+-        drafts: bool,
+-        context: ?i64,
+-        prompt_cache_gib: ?f64,
+-        bound: ?*const @import("core").checkpoint_identity.Bound,
+-    ) !*Served {
+-        return openWithLanes(gpa, io, dir, assets, drafts, context, prompt_cache_gib, 1, false, bound, null);
++    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound) !*Served {
++        return openWithLanes(gpa, io, dir, assets, drafts, context, prompt_cache_gib, 1, false, bound, null, null);
+     }
+ 
+     /// `place`: the ranks serve's flags name (null: the TF_TP_* settings).
+@@ -155,6 +148,7 @@ pub const Served = struct {
+         lanes_fixed: bool,
+         bound: ?*const @import("core").checkpoint_identity.Bound,
+         place: ?Place,
++        vision: ?api.VisionOpen,
+     ) !*Served {
+         const m = try model.Model.open(gpa, io, dir, assets, .{
+             .drafts = drafts,
+@@ -166,6 +160,7 @@ pub const Served = struct {
+             .prompt_cache_gib = prompt_cache_gib,
+             .bound = bound,
+             .place = place,
++            .vision_enabled = vision != null,
+         });
+         errdefer m.close();
+         if (m.rank() != 0) return error.NotRankZero; // the other ranks run `tf-dsv41 follow`
+@@ -259,6 +254,9 @@ pub const Served = struct {
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null, .own_prefill = m.gt.own_prefill, .prompt_tail_verify = prompt_tail_verify, .pieces_rounds = pieces_rounds, .logprobs = tgt.vtable.scored_prompt != null, .prompt_rows = s.core.backend.vtable.prompt_rows }));
+         s.host.warm_quiet = warm_turns.quietFor(s.host.info_.warm_turns);
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
++        if (vision) |vo| if (m.vision) |vr| {
++            s.host.info_.vision = @import("serve_vision.zig").offer(&s.vision_prep, io, vr.cfg, vo);
++        };
+         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
+         s.host.on_thread = .{ .ctx = m, .run = bindContext };
+         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
+diff --git a/zig/src/families/deepseek_v41/serve_vision.zig b/zig/src/families/deepseek_v41/serve_vision.zig
+new file mode 100644
+index 00000000..603fcd37
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/serve_vision.zig
+@@ -0,0 +1,93 @@
++//! Server-side `--vision` admission checks and `api.Vision` offer adapter for DeepSeek-V4.1 CUDA.
++const std = @import("std");
++const api = @import("engine_api");
++const vision = @import("vision_config.zig");
++const vision_prepare = @import("vision_prepare.zig");
++
++/// Persistent preparation context owned by `serve_engine.Served`.
++pub const Prep = struct {
++    io: std.Io,
++    cfg: vision.Config,
++};
++
++/// Validates `--vision` against the checkpoint's `config.json` before model load.
++pub fn validateStartable(a: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !bool {
++    if (o.vision == null) return true;
++    const cfg_opt = readChecked(a, io, o.dir) catch |err| {
++        problem.* = try std.fmt.allocPrint(a, "--vision: unsupported DeepSeek-V4.1 vision_config ({s})", .{@errorName(err)});
++        return false;
++    };
++    if (cfg_opt == null) {
++        problem.* = api.visionWords("this DeepSeek-V4.1 checkpoint", error.VisionWithoutTower).?;
++        return false;
++    }
++    return true;
++}
++
++fn readChecked(a: std.mem.Allocator, io: std.Io, dir: []const u8) !?vision.Config {
++    const path = try std.fs.path.join(a, &.{ dir, "config.json" });
++    defer a.free(path);
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20));
++    defer a.free(text);
++    const out_dim = readOutDim(a, text) catch 5120;
++    return vision.Config.parse(a, text, out_dim);
++}
++
++fn readOutDim(a: std.mem.Allocator, text: []const u8) !u32 {
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
++    if (root != .object) return 5120;
++    const hs = root.object.get("hidden_size") orelse return 5120;
++    return switch (hs) {
++        .integer => |i| if (i > 0 and i <= std.math.maxInt(u32)) @intCast(i) else 5120,
++        else => 5120,
++    };
++}
++
++/// Builds the server's `api.Vision` offer backed by `prep` (owned by `Served`).
++pub fn offer(prep: *Prep, io: std.Io, cfg: vision.Config, vo: api.VisionOpen) api.Vision {
++    prep.* = .{ .io = io, .cfg = cfg };
++    return .{
++        .ctx = prep,
++        .prepare = prepareFn,
++        .image_token = cfg.image_token_id,
++        .image_tokens = vo.image_tokens,
++        .max_images = vo.max_images,
++        .image_share = vo.image_share,
++        .explain = explain,
++    };
++}
++
++fn explain(err: anyerror) ?[]const u8 {
++    return switch (err) {
++        error.TooFewTokens => "the visual-token budget is too small",
++        else => null,
++    };
++}
++
++fn prepareFn(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++    const p: *const Prep = @ptrCast(@alignCast(ctx));
++    const got = try vision_prepare.prepare(p.io, a, bytes, max_tokens, p.cfg);
++    return .{ .pixels = got.pixels, .gh = got.gh, .gw = got.gw, .tokens = got.tokens, .hash = got.hash };
++}
++
++test "serve_vision: refuses --vision when checkpoint lacks vision_config and accepts when present" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(dir);
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\",\"hidden_size\":5120}" });
++    var problem: []const u8 = "";
++    try std.testing.expect(try validateStartable(a, io, .{ .dir = dir, .model_type = "deepseek_v41", .vision = null }, &problem));
++    try std.testing.expect(!try validateStartable(a, io, .{ .dir = dir, .model_type = "deepseek_v41", .vision = .{} }, &problem));
++    try std.testing.expect(std.mem.indexOf(u8, problem, "no vision tower") != null);
++
++    try tmp.dir.writeFile(io, .{
++        .sub_path = "config.json",
++        .data = "{\"model_type\":\"deepseek_v41\",\"hidden_size\":5120,\"image_token_id\":129264,\"vision_config\":{\"num_hidden_layers\":32,\"hidden_size\":1024,\"num_attention_heads\":16,\"intermediate_size\":2816,\"patch_size\":14,\"rope_theta\":10000,\"downsample_ratio\":3,\"max_image_tokens\":1024,\"min_pixels\":295936}}",
++    });
++    try std.testing.expect(try validateStartable(a, io, .{ .dir = dir, .model_type = "deepseek_v41", .vision = .{} }, &problem));
++}
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index a7da19a8..86b60c73 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -22,53 +22,34 @@ pub const GpuTarget = struct {
+     f: *fwd.Forward,
+     prompt_row: ?*LogRow = null,
+     prompt_k: u8 = 0,
+-    /// rows a prefill window takes (the decode path's buckets; the forward plans buffers for them)
+     prefill_rows: u32 = 16,
+-    /// a slot that already holds the prompt: prefill returns this choice without running the prompt again
+     resume_first: ?u32 = null,
+-    /// the most rows a window may take: the forward's buffers are planned for its buckets (run.zig has no bounds)
+     max_rows: u32 = 16,
+-    /// the prompt through the forward's own prefill (2,048-row segments) instead of `prefill_rows`-row decode windows
+     own_prefill: bool = false,
+-    /// with `own_prefill`: where the prompt's last token runs (`.verify`: first decode window; `.prefill`: last row)
+     prompt_tail: pk.PromptTail = .prefill,
+-    /// the session store over the paged pool (null: every prompt from an empty slot, nothing kept)
+     sessions: ?*sg.Sessions = null,
+-    /// several live slots (TF_DSV41_SLOTS > 1): windows in row mode over every slot, the prompt on the activated slot
+     rows: ?*batch.Batch = null,
+-    /// the keyed sampler (model.zig makes it on every rank): sampled choices; null refuses them (error.Sampling)
+     sampler: ?*samp.GpuSampler = null,
+-    /// structured output (grammar_gpu.zig, every rank): masked rows staged before their picks; null refuses them
+     grammar: ?*gg.Masks = null,
+-    /// each slot's next first token's bits (`first_mask`, taken by its prefill / finish / tail); empty: none
+     first_bits: [16][]const u32 = @splat(&.{}),
+-    /// a tree window's masks (its rows') while the resolver runs its chains
+     tree_masks: []const u32 = &.{},
+     tree_rows: usize = 0,
+-    masked_trees: u64 = 0, // tree windows with a row the grammar narrows (the tree log line)
+-    /// draft trees (`parents`): resolved as chain windows on the slot (draft/branches.zig), the last one kept by path
++    masked_trees: u64 = 0,
+     tree: branches.Resolver = .{},
+-    /// the DSpark pass the lanes drive: with `.verify`, the prefilled tail's taps go to it before the first window
+     pass: ?iface.Pass = null,
+     ingest_window: u32 = 0,
+-    /// each slot's next request's reply budget (`admit`, before its prefill): its pool admission's price
+     max_new: [16]?u64 = @splat(null),
+-    /// the next `begin`'s admission as the round planner decided it (kv/sched.zig); null: priced at `begin`
+     admission: ?Planned = null,
+-    /// each slot's last `prefill`'s resume point and miss account (`resumed` / `missed`, for the reply's cache stats)
+     last_resumed: [16]u64 = @splat(0),
+     last_miss: [16]?@import("kv").sessions.store.Miss = @splat(null),
+-    /// releases wait for `settleReleases` (the rounds: after the next round's admissions are decided)
+     defer_release: bool = false,
+-    /// TF_DSV41_ENGRAM_WARM=1 (`warm`): commit and draft-end Engram warms (every rank alike)
+     engram_warm: bool = false,
+     releasing: [16]bool = @splat(false),
+     abandoning: [16]bool = @splat(false),
+-    /// TF_DSV41_PIECE_RUNS: rounds whose pieces ran as one multi-segment run
+     piece_runs: u64 = 0,
+-    /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+     replayed: [16]bool = @splat(false),
+     replay_runs: u64 = 0,
++    vis: @import("target_vision.zig").State = .{},
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+@@ -77,7 +58,12 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .prompt_rows = promptRows };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = setImages, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .prompt_rows = promptRows };
++
++    fn setImages(p: *anyopaque, slot: u32, imgs: []const lanes.stream.Image) anyerror!void {
++        const t = self_(p);
++        try t.vis.setImages(t.f.gpa, slot, imgs);
++    }
+ 
+     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
+         const t = self_(p);
+@@ -133,11 +119,13 @@ pub const GpuTarget = struct {
+         return @import("prompt_rows_gpu.zig").run(self_(p), slot, ids, sampling, draw, k, out, first, first_k);
+     }
+ 
+-    fn prefill(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
++    fn prefill(p: *anyopaque, slot: u32, ids_in: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
+         const bits = t.takeFirst(slot);
+         if (!available(p, slot)) return error.SlotUnavailable;
+         if (t.rows) |b| try b.beginPrefill(slot) else if (slot != 0) return error.Slots;
++        defer t.vis.clearSlot(t.f.gpa, slot);
++        const ids = try t.vis.translate(t.f.gpa, slot, ids_in);
+         if (t.f.opts.trace) try @import("layer_hash_forward.zig").begin(t.f, slot, ids);
+         _ = t.takeReplayed(slot);
+         const keyed = try t.keyedOf(sampling);
+@@ -150,34 +138,29 @@ pub const GpuTarget = struct {
+             if (t.prompt_row != null) return error.LogprobsNoHeadSnapshot;
+             return first;
+         };
+-        // the request's pool pages, then a saved entry that prefixes the prompt: the slot continues, the rest prefills
+         const max_new: ?u64 = if (slot < t.max_new.len) t.max_new[slot] else null;
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+-        // a failed prompt leaves the slot empty on every rank, its pages and reservation back
+         errdefer if (t.sessions != null) t.abandon(slot);
+         const at: usize = if (t.sessions) |ss| blk: {
+-            const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
++            const r = try t.vis.resumeSafe(slot, ss, ids, max_new orelse 0);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+             break :blk @intCast(r.at);
+         } else 0;
+         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
++        try t.vis.buildRows(t.f.gpa, slot, ids.len, at);
+         const rest = ids[at..];
+-        if (t.own_prefill and t.prompt_tail == .verify) {
+-            // the rows before the last token prefill; the last token is the pending row of the first verify window
++        if (t.own_prefill and t.prompt_tail == .verify and @import("target_vision.zig").State.verifyTailSafe(ids)) {
+             const sp = pk.promptSplit(rest.len, .verify);
+-            pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+-            // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
++            pf.state(t.f).taps_rows = 0;
+             const save_at: ?u64 = if (t.sessions != null) ced.savePoint(ids.len, at) else null;
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+-                try t.f.prefill(ids[at..cut]);
+-                // full mode (and cone, whose calls end full): the piece's last rows to the drafter before the snapshot
++                try t.vis.prefillBound(t.f, slot, ids[at..cut]);
+                 if (pf.state(t.f).mode != .replay) try t.handTaps(slot);
+                 _ = try t.sessions.?.savePrompt();
+-                try t.f.prefill(ids[cut .. at + sp.prefill]);
+-            } else try t.f.prefill(rest[0..sp.prefill]);
+-            // the decoder replay over the prompt's tail (full mode: nothing)
+-            try t.f.finishPrompt();
++                try t.vis.prefillBound(t.f, slot, ids[cut .. at + sp.prefill]);
++            } else try t.vis.prefillBound(t.f, slot, rest[0..sp.prefill]);
++            try t.vis.finishBound(t.f, slot);
+             try t.handTaps(slot);
+             var one: [1]u32 = undefined;
+             var out = [_][]u32{&one};
+@@ -185,8 +168,7 @@ pub const GpuTarget = struct {
+             return one[0];
+         }
+         if (t.own_prefill) {
+-            // the keyed choice after the prompt: the last segment's last row
+-            try t.f.prefill(rest);
++            try t.vis.prefillBound(t.f, slot, rest);
+             const seg: usize = @import("forward_prefill.zig").segmentRows(t.f);
+             const last = if (rest.len % seg == 0) seg else rest.len % seg;
+             if (t.prompt_row != null) try lp.capture(t.f, @intCast(last - 1), 1);
+@@ -228,13 +210,16 @@ pub const GpuTarget = struct {
+         if (t.rows) |b| try b.beginPrefill(slot) else if (slot != 0) return error.Slots;
+     }
+ 
+-    fn begin(p: *anyopaque, slot: u32, ids: []const u32) anyerror!iface.Target.Begun {
++    fn begin(p: *anyopaque, slot: u32, ids_in: []const u32) anyerror!iface.Target.Begun {
+         const t = self_(p);
+         if (!available(p, slot)) return error.SlotUnavailable;
+         if (!(t.own_prefill and t.prompt_tail == .verify)) return error.NoPieces;
++        const has_vis = t.vis.hasImages(slot);
++        const ids = try t.vis.translate(t.f.gpa, slot, ids_in);
++        errdefer t.vis.clearSlot(t.f.gpa, slot);
+         if (t.f.opts.trace) try @import("layer_hash_forward.zig").begin(t.f, slot, ids);
+-        _ = t.takeReplayed(slot); // a batched replay of a request that never finished is not this one's
+-        const planned = t.admission;
++        _ = t.takeReplayed(slot);
++        const planned = if (has_vis) null else t.admission;
+         t.admission = null;
+         try t.onSlot(slot);
+         t.tree.clear();
+@@ -242,31 +227,35 @@ pub const GpuTarget = struct {
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+         errdefer if (t.sessions != null) t.abandon(slot);
+         pf.state(t.f).taps_rows = 0;
+-        const ss = t.sessions orelse return .{};
++        const ss = t.sessions orelse {
++            try t.vis.buildRows(t.f.gpa, slot, ids.len, 0);
++            return .{};
++        };
+         if (planned) |a| {
+             const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
+             if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
++            try t.vis.buildRows(t.f.gpa, slot, ids.len, @intCast(r.at));
+             return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+         }
+         const before = ss.stats.damaged;
+-        const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
++        const r = try t.vis.resumeSafe(slot, ss, ids, max_new orelse 0);
++        try t.vis.buildRows(t.f.gpa, slot, ids.len, @intCast(r.at));
+         return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
+     }
+ 
+-    fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
++    fn piece(p: *anyopaque, slot: u32, ids_in: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+         const t = self_(p);
++        const ids = t.vis.activeIds(slot, ids_in);
+         try t.onSlot(slot);
+         if (start == end and save) {
+-            // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
+             if (t.f.slot.pos != start or start < ced.session_min or end + 1 > ids.len) return error.NotAChain;
+             if (t.sessions) |ss| _ = try ss.savePrompt();
+             return;
+         }
+         if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
+-        // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
+         const last = ids.len - 1;
+         if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - start))]);
+-        t.f.prefill(ids[start..end]) catch |err| {
++        t.vis.prefillBound(t.f, slot, ids[start..end]) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+@@ -286,15 +275,16 @@ pub const GpuTarget = struct {
+         };
+     }
+ 
+-    fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
++    fn finish(p: *anyopaque, slot: u32, ids_in: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
++        defer t.vis.clearSlot(t.f.gpa, slot);
++        const ids = t.vis.activeIds(slot, ids_in);
+         const bits = t.takeFirst(slot);
+         try t.onSlot(slot);
+         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+-            // the decoder replay over the prompt's tail, its taps the drafter's context
+             pf.state(t.f).taps_rows = 0;
+-            try t.f.finishPrompt();
++            try t.vis.finishBound(t.f, slot);
+             try t.handTaps(slot);
+         }
+         var one: [1]u32 = undefined;
+@@ -303,10 +293,9 @@ pub const GpuTarget = struct {
+         return one[0];
+     }
+ 
+-    /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++        if (!t.vis.anyInPieces(list) and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+                 if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+@@ -344,17 +333,18 @@ pub const GpuTarget = struct {
+         return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_WARM", false);
+     }
+ 
+-    /// `finish` up to the last token (TF_DSV41_TAIL_JOIN): the decoder replay and its taps, no window pending.
+-    fn tail(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 {
++    fn tail(p: *anyopaque, slot: u32, ids_in: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 {
+         _ = draw;
+         const t = self_(p);
+-        _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
++        defer t.vis.clearSlot(t.f.gpa, slot);
++        const ids = t.vis.activeIds(slot, ids_in);
++        _ = t.takeFirst(slot);
+         try t.onSlot(slot);
+         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+-        _ = try t.keyedOf(sampling); // refused here as `finish` would, not in the round
++        _ = try t.keyedOf(sampling);
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+             pf.state(t.f).taps_rows = 0;
+-            try t.f.finishPrompt();
++            try t.vis.finishBound(t.f, slot);
+             try t.handTaps(slot);
+         }
+         return null;
+@@ -446,7 +436,7 @@ pub const GpuTarget = struct {
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+-            if (q.ids.len < 2 or n == segs.len) continue;
++            if (q.ids.len < 2 or n == segs.len or t.vis.hasImages(q.slot)) continue;
+             const end: u64 = q.ids.len - 1;
+             const tl = ced.tailOf(end);
+             if (tl.m <= 32) continue;
+@@ -559,6 +549,7 @@ pub const GpuTarget = struct {
+         return slot < t.releasing.len and !t.releasing[slot];
+     }
+     fn completeRelease(t: *GpuTarget, slot: u32) !void {
++        t.vis.clearSlot(t.f.gpa, slot);
+         if (t.abandoning[slot]) try t.empty(slot) else try t.releaseNow(slot);
+         t.releasing[slot] = false;
+         t.abandoning[slot] = false;
+diff --git a/zig/src/families/deepseek_v41/target_vision.zig b/zig/src/families/deepseek_v41/target_vision.zig
+new file mode 100644
+index 00000000..8d2f2f5f
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/target_vision.zig
+@@ -0,0 +1,148 @@
++//! Per-slot multimodal prompt state, virtual-id translation, and prefix-cache guards for `target.zig`.
++const std = @import("std");
++const lanes = @import("lanes");
++const fwd = @import("forward.zig");
++const sg = @import("sessions_gpu.zig");
++const req_admit = @import("request_admission.zig");
++const image_opts = @import("image_opts.zig");
++const prep = @import("vision_prep.zig");
++const vt = @import("cuda_vision_tower.zig");
++const vrows = @import("cuda_vision_rows.zig");
++
++pub const Image = lanes.stream.Image;
++
++/// Per-slot vision state owned by `GpuTarget` (rank 0).
++pub const State = struct {
++    tower: ?*vt.Tower = null,
++    images: [16][]Image = @splat(&.{}),
++    rows: [16]?vrows.Rows = @splat(null),
++    vids: [16]?[]u32 = @splat(null),
++
++    pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
++        for (0..16) |slot| s.clearSlot(gpa, @intCast(slot));
++    }
++
++    pub fn clearSlot(s: *State, gpa: std.mem.Allocator, slot: u32) void {
++        if (slot >= 16) return;
++        if (s.images[slot].len > 0) {
++            gpa.free(s.images[slot]);
++            s.images[slot] = &.{};
++        }
++        if (s.rows[slot]) |*r| r.deinit();
++        s.rows[slot] = null;
++        if (s.vids[slot]) |v| gpa.free(v);
++        s.vids[slot] = null;
++    }
++
++    /// Stores the borrowed image descriptors for `slot`'s next prompt.
++    pub fn setImages(s: *State, gpa: std.mem.Allocator, slot: u32, images: []const Image) !void {
++        if (slot >= 16) return error.Slots;
++        if (images.len > 0 and s.tower == null) return error.NoVision;
++        const copy: []Image = if (images.len > 0) try gpa.dupe(Image, images) else &.{};
++        if (s.images[slot].len > 0) gpa.free(s.images[slot]);
++        s.images[slot] = copy;
++    }
++
++    pub fn hasImages(s: *const State, slot: u32) bool {
++        return slot < 16 and (s.images[slot].len > 0 or s.rows[slot] != null or s.vids[slot] != null);
++    }
++
++    /// Translates `ids_in` to virtual ids for any pending images on `slot`, storing the owned slice.
++    pub fn translate(s: *State, gpa: std.mem.Allocator, slot: u32, ids_in: []const u32) ![]const u32 {
++        if (slot >= 16) return ids_in;
++        if (s.vids[slot]) |old| {
++            gpa.free(old);
++            s.vids[slot] = null;
++        }
++        const imgs = s.images[slot];
++        if (imgs.len == 0) return ids_in;
++        if (s.tower == null) return error.NoVision;
++        const out = try gpa.dupe(u32, ids_in);
++        errdefer gpa.free(out);
++        for (imgs) |im| {
++            if (@as(u64, im.at) + im.tokens > ids_in.len) return error.BadImageSpan;
++            for (0..im.tokens) |p| out[im.at + p] = prep.vid(im.hash, @intCast(p));
++        }
++        s.vids[slot] = out;
++        return out;
++    }
++
++    /// Returns the slot's translated virtual-id prompt when active, else `ids_in`.
++    pub fn activeIds(s: *const State, slot: u32, ids_in: []const u32) []const u32 {
++        if (slot < 16) if (s.vids[slot]) |v| return v;
++        return ids_in;
++    }
++
++    /// Resumes from `sessions_gpu`, declining any cached prefix that lands strictly inside an image span.
++    pub fn resumeSafe(s: *const State, slot: u32, ss: *sg.Sessions, ids: []const u32, max_new: u64) !req_admit.Resumed {
++        const imgs = if (slot < 16) s.images[slot] else &.{};
++        if (imgs.len > 0) {
++            if (try ss.find(ids)) |hit| {
++                if (cutsImage(hit.pos, imgs)) return req_admit.freshRequest(ss, ids, max_new);
++            }
++        }
++        return req_admit.resumeRequest(ss, ids, max_new);
++    }
++
++    /// Encodes all pending images reaching past `at` on rank 0's ViT tower and consumes `s.images[slot]`.
++    pub fn buildRows(s: *State, gpa: std.mem.Allocator, slot: u32, prompt_len: usize, at: usize) !void {
++        if (slot >= 16) return;
++        const imgs = s.images[slot];
++        s.images[slot] = &.{};
++        defer if (imgs.len > 0) gpa.free(imgs);
++        if (s.rows[slot]) |*r| r.deinit();
++        s.rows[slot] = null;
++        if (imgs.len == 0) return;
++        const tower = s.tower orelse return error.NoVision;
++        s.rows[slot] = try vrows.Rows.build(gpa, tower, imgs, prompt_len, at);
++    }
++
++    /// Binds `slot`'s vision rows onto `f.vision` for the duration of a prefill call.
++    pub fn bind(s: *State, f: *fwd.Forward, slot: u32) void {
++        f.vision = if (slot < 16 and s.rows[slot] != null) @ptrCast(&s.rows[slot].?) else null;
++    }
++
++    /// Runs `f.prefill(slice)` with `slot`'s vision rows bound and cleared on return.
++    pub fn prefillBound(s: *State, f: *fwd.Forward, slot: u32, slice: []const u32) !void {
++        s.bind(f, slot);
++        defer f.vision = null;
++        try f.prefill(slice);
++    }
++
++    /// Runs `f.finishPrompt()` with `slot`'s vision rows bound and cleared on return.
++    pub fn finishBound(s: *State, f: *fwd.Forward, slot: u32) !void {
++        s.bind(f, slot);
++        defer f.vision = null;
++        try f.finishPrompt();
++    }
++
++    /// True if any piece in `list` belongs to a slot carrying prompt images.
++    pub fn anyInPieces(s: *const State, list: []const @import("draft/iface.zig").Target.Piece) bool {
++        for (list) |q| if (s.hasImages(q.slot)) return true;
++        return false;
++    }
++
++    /// True if `ids` ends on a text token so `.verify` tail can run the last token in a decode window.
++    pub fn verifyTailSafe(ids: []const u32) bool {
++        return ids.len > 0 and !image_opts.isVid(ids[ids.len - 1]);
++    }
++};
++
++/// True when prefix position `pos` falls strictly inside any image span `[im.at + 1, im.at + im.tokens - 1]`.
++pub fn cutsImage(pos: u64, images: []const Image) bool {
++    for (images) |im| {
++        if (pos > im.at and pos < @as(u64, im.at) + im.tokens) return true;
++    }
++    return false;
++}
++
++test "target_vision: cutsImage detects mid-image resume and verifyTailSafe guards EOF image tokens" {
++    const imgs = [_]Image{.{ .pixels = &.{}, .gh = 3, .gw = 3, .tokens = 4, .at = 10, .hash = 7 }};
++    try std.testing.expect(!cutsImage(0, &imgs));
++    try std.testing.expect(!cutsImage(10, &imgs));
++    try std.testing.expect(cutsImage(11, &imgs));
++    try std.testing.expect(cutsImage(13, &imgs));
++    try std.testing.expect(!cutsImage(14, &imgs));
++    try std.testing.expect(State.verifyTailSafe(&.{ 1, prep.vid(7, 0), 42 }));
++    try std.testing.expect(!State.verifyTailSafe(&.{ 1, prep.vid(7, 0) }));
++}
+diff --git a/zig/src/families/deepseek_v41/vision_config.zig b/zig/src/families/deepseek_v41/vision_config.zig
+new file mode 100644
+index 00000000..864b24e4
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_config.zig
+@@ -0,0 +1,155 @@
++//! DeepSeek-V4.1 vision tower configuration, validation, and 2D RoPE table (backend-neutral).
++const std = @import("std");
++
++/// The checkpoint's `vision_config` and text output width; defaults match the shipped tower.
++pub const Config = struct {
++    layers: u32 = 32,
++    dim: u32 = 1024,
++    heads: u32 = 16,
++    inter: u32 = 2816,
++    patch: u32 = 14,
++    theta: f64 = 10000,
++    ratio: u32 = 3,
++    max_tokens: u32 = 1024,
++    min_pixels: u32 = 295936,
++    max_wh_ratio: ?u32 = null,
++    out_dim: u32 = 5120,
++    image_token_id: u32 = 129264,
++    eps: f32 = 1e-6,
++
++    pub fn headDim(c: Config) u32 {
++        return c.dim / c.heads;
++    }
++
++    /// Values in one flattened RGB patch: 3 * patch * patch.
++    pub fn patchValues(c: Config) u32 {
++        return 3 * c.patch * c.patch;
++    }
++
++    /// Values in one aligner input row: dim * ratio * ratio.
++    pub fn alignIn(c: Config) u32 {
++        return c.dim * c.ratio * c.ratio;
++    }
++
++    /// Maximum ViT patches an image can produce within `max_tokens`.
++    pub fn maxPatches(c: Config) u32 {
++        return c.max_tokens * c.ratio * c.ratio;
++    }
++
++    /// Parses `vision_config` and `image_token_id` from `config.json` bytes (null if absent or null).
++    pub fn parse(a: std.mem.Allocator, text: []const u8, out_dim: u32) !?Config {
++        var arena = std.heap.ArenaAllocator.init(a);
++        defer arena.deinit();
++        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
++        if (root != .object) return error.BadConfig;
++        const v = root.object.get("vision_config") orelse return null;
++        if (v == .null) return null;
++        if (v != .object) return error.BadConfig;
++        var c: Config = .{ .out_dim = out_dim };
++        if (try readU32(v.object, "num_hidden_layers")) |x| c.layers = x;
++        if (try readU32(v.object, "hidden_size")) |x| c.dim = x;
++        if (try readU32(v.object, "num_attention_heads")) |x| c.heads = x;
++        if (try readU32(v.object, "intermediate_size")) |x| c.inter = x;
++        if (try readU32(v.object, "patch_size")) |x| c.patch = x;
++        if (try readF64(v.object, "rope_theta")) |x| c.theta = x;
++        if (try readU32(v.object, "downsample_ratio")) |x| c.ratio = x;
++        if (try readU32(v.object, "max_image_tokens")) |x| c.max_tokens = x;
++        if (try readU32(v.object, "min_pixels")) |x| c.min_pixels = x;
++        if (try readOptU32(v.object, "max_wh_ratio")) |x| c.max_wh_ratio = x;
++        if (try readU32(root.object, "image_token_id")) |x| c.image_token_id = x;
++        try c.check();
++        return c;
++    }
++
++    /// Reads and parses `config.json` inside `dir` (null when `vision_config` is absent or null).
++    pub fn readDir(a: std.mem.Allocator, io: std.Io, dir: []const u8, out_dim: u32) !?Config {
++        const path = try std.fs.path.join(a, &.{ dir, "config.json" });
++        defer a.free(path);
++        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20));
++        defer a.free(text);
++        return parse(a, text, out_dim);
++    }
++
++    pub fn check(c: Config) !void {
++        if (c.heads == 0) return error.ZeroHeads;
++        if (c.dim % c.heads != 0 or c.headDim() != 64) return error.UnsupportedVision;
++        if (c.layers == 0 or c.patch == 0 or c.inter == 0 or c.out_dim == 0) return error.UnsupportedVision;
++        if (c.ratio < 2) return error.LowDownsampleRatio;
++        if (c.max_wh_ratio != null and c.max_wh_ratio.? == 0) return error.ZeroMaxWhRatio;
++        if (c.max_tokens < 5) return error.TooFewTokens;
++        if (!std.math.isFinite(c.theta) or c.theta <= 0) return error.UnsupportedVision;
++        if (!std.math.isFinite(c.eps) or c.eps <= 0) return error.UnsupportedVision;
++    }
++};
++
++fn readF64(o: std.json.ObjectMap, key: []const u8) !?f64 {
++    const x = o.get(key) orelse return null;
++    return switch (x) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| if (std.math.isFinite(f)) f else error.BadConfig,
++        else => error.BadConfig,
++    };
++}
++
++fn readU32(o: std.json.ObjectMap, key: []const u8) !?u32 {
++    const x = o.get(key) orelse return null;
++    return try parseU32(x);
++}
++
++fn readOptU32(o: std.json.ObjectMap, key: []const u8) !?u32 {
++    const x = o.get(key) orelse return null;
++    if (x == .null) return null;
++    return try parseU32(x);
++}
++
++fn parseU32(x: std.json.Value) !u32 {
++    return switch (x) {
++        .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @intCast(i) else error.BadConfig,
++        .float => |f| blk: {
++            if (!std.math.isFinite(f) or f < 0 or f > @as(f64, std.math.maxInt(u32)) or @floor(f) != f) return error.BadConfig;
++            break :blk @intFromFloat(f);
++        },
++        else => error.BadConfig,
++    };
++}
++
++/// 2D RoPE (cos, sin) pairs [nh * nw][hd / 2]: first half rotates by row, second by column.
++pub fn ropeTable(out: [][2]f32, nh: u32, nw: u32, hd: u32, theta: f64) void {
++    const half = hd / 2;
++    const m = half / 2;
++    std.debug.assert(out.len == @as(usize, nh) * nw * half and m <= 32);
++    var inv: [32]f32 = undefined;
++    for (0..m) |i| inv[i] = @floatCast(1.0 / std.math.pow(f64, theta, @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(half))));
++    for (0..nh) |h| for (0..nw) |w| for (0..half) |j| {
++        const pos: f32 = @floatFromInt(if (j < m) h else w);
++        const angle: f64 = pos * inv[j % m];
++        out[(h * nw + w) * half + j] = .{ @floatCast(@cos(angle)), @floatCast(@sin(angle)) };
++    };
++}
++
++test "vision_config: parses defaults, null/absent returns null, invalid bounds refused" {
++    const text =
++        \\{"image_token_id": 129264, "vision_config": {"num_hidden_layers": 32, "hidden_size": 1024, "num_attention_heads": 16,
++        \\ "intermediate_size": 2816, "patch_size": 14, "rope_theta": 10000, "downsample_ratio": 3, "max_image_tokens": 1024,
++        \\ "min_pixels": 295936, "max_wh_ratio": null}}
++    ;
++    const c = (try Config.parse(std.testing.allocator, text, 5120)).?;
++    try std.testing.expectEqual(Config{}, c);
++    try std.testing.expect((try Config.parse(std.testing.allocator, "{}", 5120)) == null);
++    try std.testing.expect((try Config.parse(std.testing.allocator, "{\"vision_config\": null}", 5120)) == null);
++    const zero = try std.mem.replaceOwned(u8, std.testing.allocator, text, "\"num_attention_heads\": 16", "\"num_attention_heads\": 0");
++    defer std.testing.allocator.free(zero);
++    try std.testing.expectError(error.ZeroHeads, Config.parse(std.testing.allocator, zero, 5120));
++    const neg = try std.mem.replaceOwned(u8, std.testing.allocator, text, "\"patch_size\": 14", "\"patch_size\": -1");
++    defer std.testing.allocator.free(neg);
++    try std.testing.expectError(error.BadConfig, Config.parse(std.testing.allocator, neg, 5120));
++}
++
++test "vision_config: 2D RoPE puts row angles first, column angles second, identity at (0, 0)" {
++    var t: [6 * 32][2]f32 = undefined;
++    ropeTable(&t, 2, 3, 64, 10000);
++    for (t[0..32]) |cs| try std.testing.expectEqual([2]f32{ 1, 0 }, cs);
++    const at = (1 * 3 + 2) * 32;
++    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(@cos(@as(f64, 1.0)))), t[at][0], 1e-7);
++    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(@cos(@as(f64, 2.0)))), t[at + 16][0], 1e-7);
++}
+diff --git a/zig/src/families/deepseek_v41/vision_prep.zig b/zig/src/families/deepseek_v41/vision_prep.zig
+new file mode 100644
+index 00000000..2d660724
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_prep.zig
+@@ -0,0 +1,157 @@
++//! Image geometry, span layout, virtual IDs, and patch extraction matching DeepSeek's image_processor.py.
++const std = @import("std");
++const vision = @import("vision_config.zig");
++
++/// First virtual id for an image position; text ids sit below it and Engram hashes it as dead.
++pub const vbase: u32 = 1 << 24;
++
++pub fn isVid(id: u32) bool {
++    return id >= vbase;
++}
++
++/// Aligner grid from a ViT patch grid: ceil(patches / ratio) per side.
++pub fn llmGrid(gh: u32, gw: u32, ratio: u32) [2]u32 {
++    return .{ (gh + ratio - 1) / ratio, (gw + ratio - 1) / ratio };
++}
++
++/// Tokens in one image span: start, each aligner row plus newline, end.
++pub fn spanTokens(lh: u32, lw: u32) u32 {
++    return lh * (lw + 1) + 2;
++}
++
++/// Role of one position inside an image span.
++pub const Kind = enum { start, row, newline, end };
++
++/// Span position `p` of an image with aligner grid `lh x lw`: its role and reading-order feature row.
++pub fn kindAt(p: u32, lh: u32, lw: u32) struct { Kind, u32 } {
++    if (p == 0) return .{ .start, 0 };
++    if (p == spanTokens(lh, lw) - 1) return .{ .end, 0 };
++    const q = p - 1;
++    const c = q % (lw + 1);
++    if (c == lw) return .{ .newline, 0 };
++    return .{ .row, (q / (lw + 1)) * lw + c };
++}
++
++/// Deterministic virtual id for image position `p` in [vbase, maxInt(i32)] so session stores accept it.
++pub fn vid(hash: u64, p: u32) u32 {
++    var h = std.hash.Wyhash.init(0x6d6167);
++    h.update(std.mem.asBytes(&hash));
++    h.update(std.mem.asBytes(&p));
++    const x: u32 = @truncate(h.final());
++    return vbase + x % (@as(u32, std.math.maxInt(i32)) - vbase);
++}
++
++/// Padded pixel canvas and resulting ViT / aligner grids.
++pub const Plan = struct { height: u32, width: u32, vit_h: u32, vit_w: u32, llm_h: u32, llm_w: u32 };
++
++/// Largest aspect-preserving pixel size (height, width) whose token span fits in `max_n`.
++fn solve(height: f64, width: f64, patch: u32, ratio: u32, max_n: u32) [2]u32 {
++    const r = height / width;
++    const max_w = @sqrt(@as(f64, @floatFromInt(max_n - 2)) / r + 0.25) - 0.5;
++    const max_h = max_w * r;
++    const cell: u32 = patch * ratio;
++    if (max_w < 1.0) return .{ (max_n - 2) / 2 * cell, cell };
++    if (max_h < 1.0) return .{ cell, (max_n - 3) * cell };
++    const c: f64 = @floatFromInt(cell);
++    const beta = @min(@floor(max_w) * c / width, @floor(max_h) * c / height);
++    const p: f64 = @floatFromInt(patch);
++    return .{ @as(u32, @intFromFloat(@floor(height * beta / p))) * patch, @as(u32, @intFromFloat(@floor(width * beta / p))) * patch };
++}
++
++/// plan_image_grid: padded canvas size, ViT patch grid, and aligner grid for `width_in x height_in`.
++pub fn plan(width_in: u32, height_in: u32, cfg: vision.Config) Plan {
++    var w: f64 = @floatFromInt(width_in);
++    var h: f64 = @floatFromInt(height_in);
++    if (cfg.max_wh_ratio) |r| if (w > h * @as(f64, @floatFromInt(r))) {
++        w = h * @as(f64, @floatFromInt(r));
++    };
++    if (w * h > 0 and w * h < @as(f64, @floatFromInt(cfg.min_pixels))) {
++        const ratio = @sqrt(@as(f64, @floatFromInt(cfg.min_pixels)) / (w * h));
++        w = @floatFromInt(@as(u64, @intFromFloat(w * ratio)));
++        h = @floatFromInt(@as(u64, @intFromFloat(h * ratio)));
++    }
++    const p = cfg.patch;
++    var bw: u32 = @as(u32, @intFromFloat(@ceil(w / @as(f64, @floatFromInt(p))))) * p;
++    var bh: u32 = @as(u32, @intFromFloat(@ceil(h / @as(f64, @floatFromInt(p))))) * p;
++    var g = llmGrid(bh / p, bw / p, cfg.ratio);
++    if (spanTokens(g[0], g[1]) > cfg.max_tokens) {
++        const s = solve(h, w, p, cfg.ratio, cfg.max_tokens);
++        bh = s[0];
++        bw = s[1];
++        g = llmGrid(bh / p, bw / p, cfg.ratio);
++    }
++    return .{ .height = bh, .width = bw, .vit_h = bh / p, .vit_w = bw / p, .llm_h = g[0], .llm_w = g[1] };
++}
++
++/// Python's round(): halves to the even integer.
++pub fn roundEven(x: f64) u32 {
++    const f = @floor(x);
++    const d = x - f;
++    const i: u32 = @intFromFloat(f);
++    if (d > 0.5) return i + 1;
++    if (d < 0.5) return i;
++    return if (i % 2 == 0) i else i + 1;
++}
++
++/// ImageOps.contain size: aspect-preserving fit inside `bw x bh`.
++pub fn contain(w: u32, h: u32, bw: u32, bh: u32) [2]u32 {
++    const im: f64 = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(h));
++    const dest: f64 = @as(f64, @floatFromInt(bw)) / @as(f64, @floatFromInt(bh));
++    if (im == dest) return .{ bw, bh };
++    if (im > dest) {
++        const nh = @max(1, roundEven(@as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(w)) * @as(f64, @floatFromInt(bw))));
++        return .{ bw, nh };
++    }
++    const nw = @max(1, roundEven(@as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(h)) * @as(f64, @floatFromInt(bh))));
++    return .{ nw, bh };
++}
++
++/// ImageOps.pad offset along the short axis: round(gap * 0.5).
++pub fn padOffset(gap: u32) u32 {
++    return roundEven(@as(f64, @floatFromInt(gap)) * 0.5);
++}
++
++/// IEEE round-to-nearest-even fp32 -> bf16 bits.
++pub fn bf16Round(v: f32) u16 {
++    const bits: u32 = @bitCast(v);
++    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @intCast((bits >> 16) | 0x0040);
++    const lsb = (bits >> 16) & 1;
++    return @intCast((bits +% 0x7FFF +% lsb) >> 16);
++}
++
++fn bf16Value(v: f32) f32 {
++    return @as(f32, @bitCast(@as(u32, bf16Round(v)) << 16));
++}
++
++/// Extracts ViT patches [n_h * n_w][3 * p * p] from RGB bytes normalized to [-1, 1] on bf16's grid.
++pub fn patches(rgb: []const u8, height: u32, width: u32, p: u32, out: []f32) void {
++    const nh = height / p;
++    const nw = width / p;
++    std.debug.assert(rgb.len == @as(usize, height) * width * 3 and out.len == @as(usize, nh) * nw * 3 * p * p);
++    for (0..nh) |by| for (0..nw) |bx| for (0..3) |c| for (0..p) |y| for (0..p) |x| {
++        const v: f32 = @floatFromInt(rgb[((by * p + y) * width + bx * p + x) * 3 + c]);
++        const t = ((v / 255.0) - 0.5) / 0.5;
++        out[((by * nw + bx) * 3 + c) * p * p + y * p + x] = bf16Value(t);
++    };
++}
++
++test "vision_prep: span layout, grid plan, rounding, and i32-safe virtual ids" {
++    try std.testing.expectEqual(@as(u32, 2 * 4 + 2), spanTokens(2, 3));
++    const k = [_]Kind{ .start, .row, .row, .row, .newline, .row, .row, .row, .newline, .end };
++    for (k, 0..) |want, p| try std.testing.expectEqual(want, kindAt(@intCast(p), 2, 3)[0]);
++    try std.testing.expectEqual(@as(u32, 4), kindAt(6, 2, 3)[1]);
++    const cfg: vision.Config = .{};
++    const small = plan(100, 100, cfg);
++    try std.testing.expect(@as(u64, small.height) * small.width >= cfg.min_pixels);
++    try std.testing.expectEqual(@as(u32, 0), small.height % 14);
++    const big = plan(4000, 3000, cfg);
++    try std.testing.expect(spanTokens(big.llm_h, big.llm_w) <= cfg.max_tokens);
++    try std.testing.expectEqual(@as(u32, 2), roundEven(2.5));
++    try std.testing.expectEqual(@as(u32, 4), roundEven(3.5));
++    for (0..256) |p| {
++        const id = vid(0xdeadbeef_cafebabe, @intCast(p));
++        try std.testing.expect(id >= vbase and id <= std.math.maxInt(i32));
++    }
++    try std.testing.expect(vid(1, 0) != vid(2, 0) and vid(1, 0) != vid(1, 1));
++    try std.testing.expectEqual(vid(7, 3), vid(7, 3));
++}
+diff --git a/zig/src/families/deepseek_v41/vision_prepare.zig b/zig/src/families/deepseek_v41/vision_prepare.zig
+new file mode 100644
+index 00000000..c0bff2f7
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_prepare.zig
+@@ -0,0 +1,119 @@
++//! Decodes PNG, JPEG, or WebP bytes into resized, gray-padded, normalized DeepSeek-V4.1 ViT patches.
++const std = @import("std");
++const picture = @import("core").picture;
++const vision = @import("vision_config.zig");
++const prep = @import("vision_prep.zig");
++
++/// Tower input fields matching `engine_api.PreparedImage`.
++pub const Prepared = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, hash: u64 };
++
++pub const Error = picture.Error || error{ OutOfMemory, TooFewTokens };
++
++const family_tag: u64 = 0x6473_7634_3176;
++
++/// Decodes and prepares `bytes` within `max_tokens` span tokens (capped by `cfg.max_tokens`).
++pub fn prepare(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, max_tokens: u32, cfg: vision.Config) Error!Prepared {
++    var c = cfg;
++    c.max_tokens = @min(max_tokens, cfg.max_tokens);
++    if (c.max_tokens < 5) return error.TooFewTokens;
++    var src = try picture.decode(io, gpa, bytes);
++    defer src.deinit(gpa);
++    const pl = prep.plan(@intCast(src.width), @intCast(src.height), c);
++    const canvas = try gpa.alloc(u8, @as(usize, pl.height) * pl.width * 3);
++    defer gpa.free(canvas);
++    const view = picture.resample.View.of(src.pixels, src.width, src.height);
++    if (c.max_wh_ratio) |r| if (src.width >= @as(usize, r) * src.height) {
++        try picture.resample.into(gpa, .pillow, view, pl.width, pl.height, canvas);
++        return finish(gpa, canvas, pl, bytes, c);
++    };
++    const fit = prep.contain(@intCast(src.width), @intCast(src.height), pl.width, pl.height);
++    @memset(canvas, 127);
++    const resized = try gpa.alloc(u8, @as(usize, fit[0]) * fit[1] * 3);
++    defer gpa.free(resized);
++    try picture.resample.into(gpa, .pillow, view, fit[0], fit[1], resized);
++    const x0: usize = if (fit[0] != pl.width) prep.padOffset(pl.width - fit[0]) else 0;
++    const y0: usize = if (fit[0] == pl.width and fit[1] != pl.height) prep.padOffset(pl.height - fit[1]) else 0;
++    for (0..fit[1]) |y| @memcpy(canvas[((y0 + y) * pl.width + x0) * 3 ..][0 .. fit[0] * 3], resized[y * fit[0] * 3 ..][0 .. fit[0] * 3]);
++    return finish(gpa, canvas, pl, bytes, c);
++}
++
++fn finish(gpa: std.mem.Allocator, canvas: []const u8, pl: prep.Plan, bytes: []const u8, c: vision.Config) Error!Prepared {
++    const px = try gpa.alloc(f32, @as(usize, pl.vit_h) * pl.vit_w * c.patchValues());
++    prep.patches(canvas, pl.height, pl.width, c.patch, px);
++    const grid = [2]u32{ pl.vit_h, pl.vit_w };
++    return .{
++        .pixels = px,
++        .gh = pl.vit_h,
++        .gw = pl.vit_w,
++        .tokens = prep.spanTokens(pl.llm_h, pl.llm_w),
++        .hash = picture.identity.withGrid(picture.identity.ofBytes(family_tag, bytes), grid),
++    };
++}
++
++/// Uncompressed solid-color PNG builder for deterministic host and GPU tests.
++pub fn solidPng(a: std.mem.Allocator, w: u32, h: u32, rgb: [3]u8) ![]u8 {
++    const row = 1 + 3 * @as(usize, w);
++    const raw = try a.alloc(u8, row * h);
++    defer a.free(raw);
++    for (0..h) |y| {
++        raw[y * row] = 0;
++        for (0..w) |x| @memcpy(raw[y * row + 1 + 3 * x ..][0..3], &rgb);
++    }
++    var z: std.ArrayList(u8) = .empty;
++    defer z.deinit(a);
++    try z.appendSlice(a, &.{ 0x78, 0x01 });
++    var at: usize = 0;
++    while (at < raw.len) {
++        const n: u16 = @intCast(@min(raw.len - at, 65535));
++        try z.append(a, if (at + n == raw.len) 1 else 0);
++        try z.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, n)));
++        try z.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, ~n)));
++        try z.appendSlice(a, raw[at..][0..n]);
++        at += n;
++    }
++    try z.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, std.hash.Adler32.hash(raw))));
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(a);
++    try out.appendSlice(a, "\x89PNG\r\n\x1a\n");
++    const ihdr = std.mem.toBytes(std.mem.nativeToBig(u32, w)) ++ std.mem.toBytes(std.mem.nativeToBig(u32, h)) ++ [5]u8{ 8, 2, 0, 0, 0 };
++    for ([_]struct { *const [4]u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z.items }, .{ "IEND", "" } }) |c| {
++        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(c[1].len))));
++        try out.appendSlice(a, c[0]);
++        try out.appendSlice(a, c[1]);
++        var crc = std.hash.Crc32.init();
++        crc.update(c[0]);
++        crc.update(c[1]);
++        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, crc.final())));
++    }
++    return out.toOwnedSlice(a);
++}
++
++fn bf(v: f32) f32 {
++    return @as(f32, @bitCast(@as(u32, prep.bf16Round(v)) << 16));
++}
++
++test "vision_prepare: 60x50 grows to 602x502 inside 602x504 padded with gray 127" {
++    const a = std.testing.allocator;
++    const png = try solidPng(a, 60, 50, .{ 200, 100, 50 });
++    defer a.free(png);
++    const cfg: vision.Config = .{};
++    const p = try prepare(std.testing.io, a, png, 1024, cfg);
++    defer a.free(p.pixels);
++    try std.testing.expectEqual(@as(u32, 36), p.gh);
++    try std.testing.expectEqual(@as(u32, 43), p.gw);
++    try std.testing.expectEqual(prep.spanTokens(12, 15), p.tokens);
++    const gray = bf((127.0 / 255.0 - 0.5) / 0.5);
++    const want = [3]f32{ bf((200.0 / 255.0 - 0.5) / 0.5), bf((100.0 / 255.0 - 0.5) / 0.5), bf((50.0 / 255.0 - 0.5) / 0.5) };
++    const pp: usize = 14 * 14;
++    for (0..3) |c| {
++        try std.testing.expectEqual(gray, p.pixels[c * pp]);
++        try std.testing.expectEqual(want[c], p.pixels[c * pp + 14]);
++        const last = (35 * 43) * 3 * pp;
++        try std.testing.expectEqual(want[c], p.pixels[last + c * pp + 12 * 14]);
++        try std.testing.expectEqual(gray, p.pixels[last + c * pp + 13 * 14]);
++    }
++    const small = try prepare(std.testing.io, a, png, 100, cfg);
++    defer a.free(small.pixels);
++    try std.testing.expect(small.tokens <= 100 and small.hash != p.hash);
++    try std.testing.expectError(error.TooFewTokens, prepare(std.testing.io, a, png, 4, cfg));
++}
+diff --git a/zig/src/families/deepseek_v41/zero3_prefill.zig b/zig/src/families/deepseek_v41/zero3_prefill.zig
+index 3b559909..231d6ddc 100644
+--- a/zig/src/families/deepseek_v41/zero3_prefill.zig
++++ b/zig/src/families/deepseek_v41/zero3_prefill.zig
+@@ -269,7 +269,7 @@ fn checkWorkspace(a: std.mem.Allocator, plan: *const buffers.Plan, cs: []const c
+ 
+ pub fn run(f: *Forward, ids: []const u32) !bool {
+     const st = pf.state(f);
+-    if (st.mode != .replay or !st.k4 or st.k4_rows != 4096 or f.vision != null or f.gated or f.multi != null) return false;
++    if (st.mode != .replay or !st.k4 or st.k4_rows != 4096 or @import("image_opts.zig").hasImage(ids) or f.gated or f.multi != null) return false;
+     const start = f.slot.pos;
+     const n: u32 = @intCast(ids.len / 4);
+     const total: u32 = @intCast(ids.len);
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 8e0999bc..49c1ab50 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -137,6 +137,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PREFILL_CHUNK", .scope = .dsv41, .kind = .u32, .min = 32, .max = 4096, .step = 16, .trim = " ", .forms = "a whole count 32..4096, a multiple of 16 (default automatic)" },
+             .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .scope = .dsv41, .kind = .u32, .trim = " \t\r\n", .max = 600000, .forms = "whole milliseconds from 0 to 600000 (0: no limit)" },
+             .{ .name = "TF_DSV41_RELEASE_PREVIEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_VISION", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+         };
+     };
+ }
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 972ac679..598c48f7 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -155,6 +155,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_BOOT_MEASURED", "auto" },
+         .{ "TF_DSV41_KV_SPLIT_COMPACT", "0" },
+         .{ "TF_DSV41_PREFILL_CHUNK", "32" },
++        .{ "TF_DSV41_VISION", "1" },
+     };
+     for (cases) |c| {
+         try t.expectEqual(e.Scope.dsv41, e.rule(c[0]).scope);
+diff --git a/zig/tests/cuda/contract_deepseek_images.zig b/zig/tests/cuda/contract_deepseek_images.zig
+index e98e776c..4c11664d 100644
+--- a/zig/tests/cuda/contract_deepseek_images.zig
++++ b/zig/tests/cuda/contract_deepseek_images.zig
+@@ -30,6 +30,7 @@ pub const names = [_][]const u8{
+     "dsv41_kvsplit",
+     "dsv41_glue",
+     "dsv41_fitq2_glue",
++    "dsv41_vision",
+     "dsv41_x3gm3",
+     "dsv41_pfglue",
+     "dsv41_router_glue",
+-- 
+2.54.0 (Apple Git-157)
+

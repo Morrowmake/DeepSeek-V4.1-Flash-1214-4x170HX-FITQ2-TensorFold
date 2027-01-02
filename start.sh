@@ -45,6 +45,7 @@ launch() {
 serve_args=(serve "$MODEL_DIR" --host "$HOST" --port "$PORT" --name "$SERVED_NAME"
   --context "$CONTEXT" --max-tokens "$MAX_TOKENS" --top-p "$TOP_P" --no-thinking)
 if [[ ${TOP_K:-0} != 0 ]]; then serve_args+=(--top-k "$TOP_K"); fi
+if [[ ${VISION:-0} == 1 ]]; then serve_args+=(--vision); fi
 launch 0 tensorfold-dsv41 "${serve_args[@]}"
 for ((rank=1; rank<TP; rank++)); do launch "$rank" tf-dsv41 follow "$MODEL_DIR" "$TF_DSV41_ASSETS"; done
 deadline=$((SECONDS + 3600))
