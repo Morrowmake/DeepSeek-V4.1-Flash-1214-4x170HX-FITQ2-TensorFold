@@ -10,4 +10,5 @@
 : "${WKV_COMPACT:=1}"
 : "${EDIT_LEARNER:=1}"
 : "${DRAFT_DEPTH:=7}"       # 5, 6 or 7
-: "${VISION:=0}"            # Set 1 to enable --vision multimodal image input (+0.90 GiB on rank 0)
+: "${VISION:=0}"            # Set 1 to enable --vision multimodal image input (+0.90 GiB on rank 0; defaults POOL_TOKENS=2097152)
+# : "${POOL_TOKENS:=3145728}" # Optional shared KV pool override (defaults: 3145728 text-only, 2097152 with VISION=1)

@@ -2,6 +2,7 @@
 
 ## 2027-01-02
 
+- Automatically size the shared KV pool to `2,097,152` tokens (`POOL_TOKENS`, overridable) when `VISION=1` (`3,145,728` when `VISION=0`), freeing `~1.75 GiB`/GPU so rank 0 retains full headroom for the `+0.90 GiB` vision tower, 128 CUDA row graphs, and the `5.1 GiB` transient 4K prefill workspace.
 - Add native CUDA DeepSeek-V4.1 vision tower and opt-in `--vision` multimodal serving (`VISION=1`, `patches/upstream/0006-deepseek-v41-cuda-vision.patch`): 32-layer ViT + 3×3 pixel-unshuffle aligner loaded on rank 0 (`+0.90 GiB` VRAM, supporting both BF16/FP8 and FITQ 2.0 `fq6`/`plain8`/`exact` vision weights), `bias_vl` MoE router bias across all 4 ranks, multi-image prompts, and image-aware prefix caching with collision and mid-image resume guards.
 
 ## 2026-12-31
